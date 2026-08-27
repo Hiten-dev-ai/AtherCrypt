@@ -67,6 +67,57 @@ function circle(cx, cy, radius, color) {
   }
 }
 
+function polygon(points, color) {
+  // Rasterize convex / simple polygon
+  let minY = size;
+  let maxY = 0;
+  for (const p of points) {
+    if (p[1] < minY) minY = Math.floor(p[1]);
+    if (p[1] > maxY) maxY = Math.ceil(p[1]);
+  }
+  minY = Math.max(0, minY);
+  maxY = Math.min(size - 1, maxY);
+
+  for (let y = minY; y <= maxY; y += 1) {
+    const intersections = [];
+    for (let i = 0; i < points.length; i += 1) {
+      const p1 = points[i];
+      const p2 = points[(i + 1) % points.length];
+      if ((p1[1] <= y && p2[1] > y) || (p2[1] <= y && p1[1] > y)) {
+        const x = p1[0] + ((y - p1[1]) / (p2[1] - p1[1])) * (p2[0] - p1[0]);
+        intersections.push(x);
+      }
+    }
+    intersections.sort((a, b) => a - b);
+    for (let i = 0; i < intersections.length; i += 2) {
+      if (i + 1 < intersections.length) {
+        const xStart = Math.max(0, Math.ceil(intersections[i]));
+        const xEnd = Math.min(size - 1, Math.floor(intersections[i + 1]));
+        for (let x = xStart; x <= xEnd; x += 1) {
+          setPixel(x, y, color);
+        }
+      }
+    }
+  }
+}
+
+function drawShield(cx, topY, halfW, straightH, totalH, color) {
+  for (let y = topY; y <= topY + totalH; y += 1) {
+    let curHalfW;
+    if (y <= topY + straightH) {
+      curHalfW = halfW;
+    } else {
+      const prog = (y - (topY + straightH)) / (totalH - straightH);
+      curHalfW = halfW * Math.cos((prog * Math.PI) / 2);
+    }
+    const xStart = Math.round(cx - curHalfW);
+    const xEnd = Math.round(cx + curHalfW);
+    for (let x = xStart; x <= xEnd; x += 1) {
+      setPixel(x, y, color);
+    }
+  }
+}
+
 function writePng() {
   const rows = Buffer.alloc((size * 4 + 1) * size);
   for (let y = 0; y < size; y += 1) {
@@ -96,17 +147,27 @@ const green = [155, 225, 61, 255];
 const black = [3, 5, 3, 255];
 const dark = [8, 12, 5, 255];
 
+// Outer frame and bright green background
 roundedRect(18, 18, 220, 220, 30, black);
 roundedRect(34, 34, 188, 188, 22, green);
-roundedRect(62, 103, 132, 92, 8, black);
-roundedRect(76, 117, 104, 64, 5, dark);
-circle(128, 148, 19, green);
-rect(119, 148, 18, 42, green);
-rect(90, 76, 76, 29, black);
-rect(90, 64, 29, 58, black);
-rect(137, 64, 29, 58, black);
-rect(104, 50, 48, 24, black);
-rect(104, 78, 48, 18, green);
+
+// Outer black shield
+drawShield(128, 62, 52, 52, 130, black);
+
+// Inner dark shield accent
+drawShield(128, 72, 42, 46, 114, dark);
+
+// Inner sleek keyhole emblem in green
+circle(128, 110, 14, green);
+polygon(
+  [
+    [120, 110],
+    [136, 110],
+    [139, 148],
+    [117, 148],
+  ],
+  green,
+);
 
 writePng();
 console.log(`Wrote ${iconPath}`);

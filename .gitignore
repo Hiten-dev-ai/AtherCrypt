@@ -1,5 +1,6 @@
 .venv/
 node_modules/
+.electron-dist/
 dist/
 build/
 release/
