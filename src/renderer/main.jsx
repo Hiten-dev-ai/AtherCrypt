@@ -150,8 +150,8 @@ const READY_SETUP_STATUS = {
   requiresUsbKey: false,
   usbKeyCount: 0,
   encryptedStorageReady: true,
-  encryptedFolder: "Rapsheet/rapsheet-encrypted",
-  plainFolder: "Rapsheet/rapsheet",
+  encryptedFolder: "AtherCrypt/rapsheet-encrypted",
+  plainFolder: "AtherCrypt/rapsheet",
   encryptionMode: "crypt",
   migrationCompletedAt: "",
   setupCompletedAt: "",
@@ -237,6 +237,8 @@ function App() {
   const activeProfileIdRef = useRef("legacy");
   const usbStatusRefreshRef = useRef(null);
   const mountStatusRefreshRef = useRef(null);
+  const mountStatusEpochRef = useRef(0);
+  const sessionActiveRef = useRef(false);
   const unlockInFlightRef = useRef(false);
   const setupPreparationRef = useRef(false);
 
@@ -340,13 +342,15 @@ function App() {
     });
 
     const removeMounted = rapsheetApi.onAutoMounted((payload) => {
+      mountStatusEpochRef.current += 1;
+      sessionActiveRef.current = true;
       setBusy(false);
       setMountTransition(false);
       setSyncing(false);
       setManualLockOnly(true);
       setMountInfo({
         drive: payload.drive ?? "R:",
-        remotePath: payload.remotePath ?? "rapsheet_drive:rapsheet",
+        remotePath: payload.remotePath ?? "rapsheet_secure:",
       });
       setSecondsLeft(SESSION_SECONDS);
       setSessionEndsAt(0);
@@ -356,7 +360,7 @@ function App() {
     });
 
     const removeState = rapsheetApi.onAutoMountState((payload) => {
-      if (payload.state === "mounting") {
+      if (payload.state === "mounting" && !sessionActiveRef.current) {
         setMountTransition(true);
         setProcessText(["TRUSTED USB DETECTED", "MOUNTING ATHERCRYPT"]);
         setProcessProgress(70);
@@ -425,6 +429,8 @@ function App() {
   }, []);
 
   function applyLockedState(message = "", options = {}) {
+    mountStatusEpochRef.current += 1;
+    sessionActiveRef.current = false;
     setBusy(false);
     setMountTransition(false);
     setFlushing(false);
@@ -492,33 +498,58 @@ function App() {
   async function restoreMountedSession() {
     if (mountStatusRefreshRef.current) return mountStatusRefreshRef.current;
 
+    const requestEpoch = mountStatusEpochRef.current;
+    const requestProfileId = activeProfileIdRef.current;
     const refresh = (async () => {
       try {
         const mountStatus = await rapsheetApi.getMountStatus();
+        if (
+          requestEpoch !== mountStatusEpochRef.current ||
+          requestProfileId !== activeProfileIdRef.current ||
+          unlockInFlightRef.current
+        ) return false;
+
+        if (mountStatus?.mounted) {
+          sessionActiveRef.current = true;
+          const restoredManualLockOnly = Boolean(mountStatus.manualLockOnly);
+          const restoredEndsAt = Number(mountStatus.sessionEndsAt) || 0;
+          setMountInfo({
+            drive: mountStatus.drive ?? "R:",
+            remotePath: mountStatus.remotePath ?? "rapsheet_secure:",
+          });
+          setManualLockOnly(restoredManualLockOnly);
+          setSessionEndsAt(restoredEndsAt);
+          setSessionTotal(Number(mountStatus.sessionDurationMs) || SESSION_SECONDS * 1000);
+          setSecondsLeft(restoredEndsAt ? Math.max(0, Math.ceil((restoredEndsAt - Date.now()) / 1000)) : SESSION_SECONDS);
+          setResult({ kind: "ready", message: "SESSION VERIFIED" });
+          setSessionActive(true);
+          setMountTransition(false);
+          setSyncing(false);
+          setBusy(false);
+          setFlushing(false);
+          return true;
+        }
+
+        if (sessionActiveRef.current && mountStatus?.state !== "error" && mountStatus?.state !== "sync-pending") {
+          return true;
+        }
+
         if (mountStatus?.checkingUsb || mountStatus?.mounting) {
-          if (!unlockInFlightRef.current) {
-            setSessionActive(false);
-            setFlushing(false);
-            setProcessText(
-              mountStatus.checkingUsb
-                ? ["CHECKING ATHERCRYPT KEY", "LOOKING FOR TRUSTED USB"]
-                : ["MOUNTING ATHERCRYPT", "PREPARING ATHERCRYPT DRIVE"],
-            );
-            setProcessProgress(mountStatus.checkingUsb ? 35 : 70);
-            setResult(null);
-            setBusy(true);
-          }
+          setFlushing(false);
+          setProcessText(
+            mountStatus.checkingUsb
+              ? ["CHECKING ATHERCRYPT KEY", "LOOKING FOR TRUSTED USB"]
+              : ["MOUNTING ATHERCRYPT", "PREPARING ATHERCRYPT DRIVE"],
+          );
+          setProcessProgress(mountStatus.checkingUsb ? 35 : 70);
+          setResult(null);
+          setBusy(true);
           return true;
         }
 
         if (!mountStatus?.mounted) {
-          if (unlockInFlightRef.current || flushing) {
+          if (flushing) {
             return false;
-          }
-          if (sessionActive) {
-            setSessionActive(false);
-            setMountInfo(null);
-            setManualLockOnly(false);
           }
           setSyncing(Boolean(mountStatus?.syncing));
           if (mountStatus?.state === "error" || mountStatus?.state === "sync-pending") {
@@ -531,24 +562,6 @@ function App() {
           }
           return false;
         }
-
-        const restoredManualLockOnly = Boolean(mountStatus.manualLockOnly);
-        const restoredEndsAt = Number(mountStatus.sessionEndsAt) || 0;
-        setMountInfo({
-          drive: mountStatus.drive ?? "R:",
-          remotePath: mountStatus.remotePath ?? "rapsheet_secure:",
-        });
-        setManualLockOnly(restoredManualLockOnly);
-        setSessionEndsAt(restoredEndsAt);
-        setSessionTotal(Number(mountStatus.sessionDurationMs) || SESSION_SECONDS * 1000);
-        setSecondsLeft(restoredEndsAt ? Math.max(0, Math.ceil((restoredEndsAt - Date.now()) / 1000)) : SESSION_SECONDS);
-        setResult({ kind: "ready", message: "SESSION VERIFIED" });
-        setSessionActive(true);
-        setMountTransition(false);
-        setSyncing(false);
-        setBusy(false);
-        setFlushing(false);
-        return true;
       } catch {
         return false;
       }
@@ -596,6 +609,7 @@ function App() {
   async function unlock(event) {
     event.preventDefault();
     const usingUsbUnlock = usbUnlockReady && !key;
+    mountStatusEpochRef.current += 1;
     unlockInFlightRef.current = true;
     setBusy(true);
     setMountTransition(true);
@@ -634,6 +648,8 @@ function App() {
       setSessionTotal(Number(response.sessionDurationMs) || SESSION_SECONDS * 1000);
       setSecondsLeft(endsAt ? Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)) : SESSION_SECONDS);
       setResult({ kind: "ready", message: response.message ?? "SESSION VERIFIED" });
+      mountStatusEpochRef.current += 1;
+      sessionActiveRef.current = true;
       setSessionActive(true);
       setSyncing(false);
       await delay(80);

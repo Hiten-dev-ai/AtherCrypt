@@ -17,6 +17,7 @@ const {
   profileForUsbPayload,
 } = require("./profiles.cjs");
 const { safeMetadataFolder, safeCryptRemoteName } = require("./remote-metadata.cjs");
+const { ROOT_FOLDER, LEGACY_ROOT_FOLDER, planRootRename, rebaseLegacyFolder } = require("./drive-layout.cjs");
 
 const legacyUserData = path.join(app.getPath("appData"), "Rapsheet");
 const userData = fs.existsSync(legacyUserData) ? legacyUserData : path.join(app.getPath("appData"), "AtherCrypt");
@@ -69,6 +70,8 @@ let backgroundSyncPromise = null;
 let lockUnmountPromise = null;
 let finishLockUnmount = null;
 let mountRcConnection = null;
+let winFspInstalledCached = false;
+let explorerOpenTimer = null;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
@@ -80,7 +83,8 @@ if (!gotSingleInstanceLock) {
 }
 
 const DEFAULT_MOUNT_DRIVE = "R:";
-const RAPSHEET_ROOT_FOLDER = "Rapsheet";
+const RAPSHEET_ROOT_FOLDER = ROOT_FOLDER;
+const LEGACY_RAPSHEET_ROOT_FOLDER = LEGACY_ROOT_FOLDER;
 const LEGACY_RAPSHEET_FOLDER = "rapsheet";
 const LEGACY_RAPSHEET_CONFIG_FOLDER = "rapsheet-config";
 const LEGACY_NESTED_CONFIG_FOLDER = "rapsheet/config";
@@ -88,6 +92,8 @@ const LEGACY_RAPSHEET_ENCRYPTED_FOLDER = "rapsheet-encrypted";
 const RAPSHEET_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet`;
 const RAPSHEET_ENCRYPTED_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet-encrypted`;
 const RAPSHEET_CONFIG_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet-config`;
+const LEGACY_ROOT_CONFIG_FOLDER = `${LEGACY_RAPSHEET_ROOT_FOLDER}/rapsheet-config`;
+const LEGACY_ROOT_ENCRYPTED_FOLDER = `${LEGACY_RAPSHEET_ROOT_FOLDER}/rapsheet-encrypted`;
 const RAPSHEET_REMOTE_META = ".rapsheet.json";
 const RAPSHEET_REMOTE = "rapsheet_drive";
 const RAPSHEET_CRYPT_REMOTE = "rapsheet_secure";
@@ -741,6 +747,13 @@ function normalizeDriveFolder(folder) {
   return String(folder || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
+function vaultRootFolder(config) {
+  const encryptedFolder = normalizeDriveFolder(config.googleDrive.encryptedFolder);
+  return encryptedFolder.startsWith(`${LEGACY_RAPSHEET_ROOT_FOLDER}/`)
+    ? LEGACY_RAPSHEET_ROOT_FOLDER
+    : RAPSHEET_ROOT_FOLDER;
+}
+
 function sameDriveFolder(left, right) {
   return normalizeDriveFolder(left).toLowerCase() === normalizeDriveFolder(right).toLowerCase();
 }
@@ -913,6 +926,19 @@ async function probeGoogleDriveRemote() {
   return runRclone(["lsf", `${RAPSHEET_REMOTE}:`, "--max-depth", "1"], { timeoutMs: 12000 });
 }
 
+async function listRemoteRootEntries(remote) {
+  const result = await runRclone(["lsjson", `${remote}:`, "--dirs-only", "--no-modtime", "--no-mimetype"], { timeoutMs: 12000 });
+  if (result.status !== 0) throw new Error(rcloneFailureMessage(result, "Could not inspect Google Drive folders."));
+  try {
+    const entries = JSON.parse(result.stdout);
+    if (!Array.isArray(entries)) throw new Error("Invalid Drive folder listing.");
+    return entries.filter((entry) => entry.IsDir && typeof entry.Name === "string")
+      .map((entry) => ({ name: entry.Name, id: typeof entry.ID === "string" ? entry.ID : "" }));
+  } catch {
+    throw new Error("Could not parse the Google Drive folder listing.");
+  }
+}
+
 async function findRemoteFolder(remote, folder) {
   const remotePath = googleDrivePath(remote, folder);
   const direct = await runRclone(["lsf", remotePath, "--max-depth", "1"], { timeoutMs: 12000 });
@@ -951,26 +977,22 @@ async function remoteFolderHasEntries(remote, folder) {
   return result.status === 0 && Boolean(result.stdout.trim());
 }
 
-async function hasUnrecognizedEncryptedStorage(remote) {
-  const folders = [...new Set([RAPSHEET_ENCRYPTED_FOLDER, LEGACY_RAPSHEET_ENCRYPTED_FOLDER])];
-  const checks = await Promise.all(folders.map((folder) => remoteFolderHasEntries(remote, folder)));
-  return checks.some(Boolean);
+async function hasUnrecognizedEncryptedStorage(remote, rootEntries = null) {
+  const roots = (rootEntries || await listRemoteRootEntries(remote)).map((entry) => entry.name);
+  const folders = [...new Set([RAPSHEET_ENCRYPTED_FOLDER, LEGACY_ROOT_ENCRYPTED_FOLDER, LEGACY_RAPSHEET_ENCRYPTED_FOLDER])];
+  for (const folder of folders) {
+    if (roots.includes(folder.split("/")[0]) && await remoteFolderHasEntries(remote, folder)) return true;
+  }
+  return false;
 }
 
 async function ensureRemoteFolder(remote, folder) {
-  const existing = await findRemoteFolder(remote, folder);
-  if (existing.ok) return existing;
-
   const remotePath = googleDrivePath(remote, folder);
   const result = await runRclone(["mkdir", remotePath], { timeoutMs: 30000 });
   if (result.status !== 0) {
     throw new Error(rcloneFailureMessage(result, `Could not create Google Drive folder: ${remotePath}`));
   }
-
-  const created = await findRemoteFolder(remote, folder);
-  if (created.ok) return created;
-
-  throw new Error(created.message || `Google Drive folder is not ready: ${remotePath}`);
+  return { ok: true, folder, remotePath };
 }
 
 function remoteSetupMetadataPath(remote = RAPSHEET_REMOTE, folder = RAPSHEET_CONFIG_FOLDER) {
@@ -1252,24 +1274,6 @@ function writeRcloneConfigSection(sectionName, values) {
   fs.writeFileSync(configPath, `${nextLines.join(os.EOL)}${os.EOL}`, "utf8");
 }
 
-async function cacheGoogleDriveRootFolderId(config) {
-  const remoteName = config.googleDrive.remote || RAPSHEET_REMOTE;
-  const initialSection = parseRcloneConfig()[remoteName];
-  if (!initialSection || initialSection.type !== "drive" || initialSection.root_folder_id) return false;
-
-  const result = await runRclone(["lsf", `${remoteName}:`, "--max-depth", "0", "--log-level", "DEBUG"], {
-    timeoutMs: 45 * 1000,
-  });
-  const output = `${result.stdout}\n${result.stderr}`;
-  const match = output.match(/root_folder_id\s*=\s*['"]?([A-Za-z0-9_-]+)['"]?\s*-\s*save this in the config/i);
-  if (!match) return false;
-
-  const refreshedSection = parseRcloneConfig()[remoteName];
-  if (!refreshedSection || refreshedSection.type !== "drive" || refreshedSection.root_folder_id) return false;
-  writeRcloneConfigSection(remoteName, { ...refreshedSection, root_folder_id: match[1] });
-  return true;
-}
-
 function ensureCryptRemoteFromStoredConfig(config, bundle) {
   if (!bundle || bundle.type !== USB_UNLOCK_TYPE || bundle.version !== 1 || !bundle.password || !bundle.password2) {
     throw new Error("USB key unlock data is invalid.");
@@ -1365,26 +1369,29 @@ async function parseRemoteSetupMetadataResult(result) {
   }
 }
 
-async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHEET_CONFIG_FOLDER) {
+async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHEET_CONFIG_FOLDER, rootEntries = null) {
   const paths = [
     remoteSetupMetadataPath(remote, folder),
     remoteSetupMetadataPath(remote, RAPSHEET_CONFIG_FOLDER),
+    remoteSetupMetadataPath(remote, LEGACY_ROOT_CONFIG_FOLDER),
     remoteSetupMetadataPath(remote, LEGACY_NESTED_CONFIG_FOLDER),
     remoteSetupMetadataPath(remote, LEGACY_RAPSHEET_CONFIG_FOLDER),
     legacyRemoteSetupMetadataPath(remote, LEGACY_RAPSHEET_FOLDER),
   ];
 
+  const roots = (rootEntries || await listRemoteRootEntries(remote)).map((entry) => entry.name);
   for (const remotePath of [...new Set(paths)]) {
+    const root = remotePath.slice(`${remote}:`.length).split("/")[0];
+    if (!roots.includes(root)) continue;
     const result = await runRclone(["cat", remotePath], { timeoutMs: 12000 });
     const metadata = await parseRemoteSetupMetadataResult(result);
     if (metadata) return metadata;
   }
-
   return null;
 }
 
-async function syncRemoteSetupMetadataToLocal(config = loadDeviceConfig()) {
-  const metadata = await readRemoteSetupMetadata(config.googleDrive.remote || RAPSHEET_REMOTE);
+async function syncRemoteSetupMetadataToLocal(config = loadDeviceConfig(), rootEntries = null) {
+  const metadata = await readRemoteSetupMetadata(config.googleDrive.remote || RAPSHEET_REMOTE, RAPSHEET_CONFIG_FOLDER, rootEntries);
   if (!metadata) return false;
   const incomingVaultId = vaultFingerprint({ security: metadata.security });
   if (incomingVaultId && profileCatalog) {
@@ -1440,8 +1447,9 @@ async function writeRemoteSetupMetadata(config) {
 
   const tempPath = path.join(profileStateDir(), "remote-setup.json");
   const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
-  await ensureRemoteFolder(remote, RAPSHEET_CONFIG_FOLDER);
-  const remotePath = remoteSetupMetadataPath(remote, RAPSHEET_CONFIG_FOLDER);
+  const folder = `${vaultRootFolder(config)}/rapsheet-config`;
+  await ensureRemoteFolder(remote, folder);
+  const remotePath = remoteSetupMetadataPath(remote, folder);
   fs.writeFileSync(tempPath, JSON.stringify(remoteSetupMetadataFromConfig(config), null, 2), "utf8");
 
   try {
@@ -1498,6 +1506,65 @@ async function copyRemoteFolderToCanonical(remote, sourceFolder, targetFolder, o
   return true;
 }
 
+async function migrateLegacyRootFolder(config) {
+  if (vaultRootFolder(config) !== LEGACY_RAPSHEET_ROOT_FOLDER || !hasRapsheetKey(config)) return false;
+  if (fs.existsSync(localSessionPath())) {
+    throw new Error("Encrypted local changes are pending recovery. Unlock the existing vault before renaming its Drive folder.");
+  }
+
+  const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
+  const folders = await listRemoteRootEntries(remote);
+  const plan = planRootRename(config.googleDrive.encryptedFolder, folders.map((entry) => entry.name), true);
+  if (!plan) return false;
+
+  const metadataFolder = plan.move ? LEGACY_ROOT_CONFIG_FOLDER : RAPSHEET_CONFIG_FOLDER;
+  const metadataResult = await runRclone(["cat", remoteSetupMetadataPath(remote, metadataFolder)], { timeoutMs: 12000 });
+  const metadata = await parseRemoteSetupMetadataResult(metadataResult);
+  if (
+    metadata?.type !== "rapsheet-setup" || !hasValidKeyMaterial(metadata.security) ||
+    !safeTimingEqualHex(metadata.security.rapsheetKeyHash, config.security.rapsheetKeyHash) ||
+    !safeTimingEqualHex(metadata.security.rapsheetKeySalt, config.security.rapsheetKeySalt) ||
+    (metadata.security.cryptSalt && config.security.cryptSalt &&
+      !safeTimingEqualHex(metadata.security.cryptSalt, config.security.cryptSalt))
+  ) {
+    throw new Error("The existing Drive folder does not match this AtherCrypt vault. No data was moved.");
+  }
+
+  if (plan.move) {
+    const sourceId = folders.find((entry) => entry.name === LEGACY_RAPSHEET_ROOT_FOLDER)?.id;
+    if (!sourceId || sourceId.includes("\t")) {
+      throw new Error("The Rapsheet folder has no unique Google Drive ID. It was not renamed.");
+    }
+    const featuresResult = await runRclone(["backend", "features", `${remote}:`], { timeoutMs: 12000 });
+    let supportsDirectoryMove = false;
+    try { supportsDirectoryMove = featuresResult.status === 0 && JSON.parse(featuresResult.stdout).Features?.DirMove === true; } catch {}
+    if (!supportsDirectoryMove) {
+      throw new Error("Google Drive does not support a safe server-side folder rename here. No data was moved.");
+    }
+    const result = await runRclone([
+      "moveto",
+      googleDrivePath(remote, LEGACY_RAPSHEET_ROOT_FOLDER),
+      googleDrivePath(remote, RAPSHEET_ROOT_FOLDER),
+      "--retries", "1",
+    ], { timeoutMs: 120000 });
+    if (result.status !== 0) {
+      throw new Error(rcloneFailureMessage(result, "Could not rename the Rapsheet folder. Check both Drive folders before retrying."));
+    }
+    const after = await listRemoteRootEntries(remote);
+    if (
+      after.some((entry) => entry.name === LEGACY_RAPSHEET_ROOT_FOLDER) ||
+      after.find((entry) => entry.name === RAPSHEET_ROOT_FOLDER)?.id !== sourceId
+    ) {
+      throw new Error("The Drive folder rename could not be verified. Local paths were not changed.");
+    }
+  }
+
+  config.googleDrive.plainFolder = rebaseLegacyFolder(config.googleDrive.plainFolder);
+  config.googleDrive.encryptedFolder = rebaseLegacyFolder(config.googleDrive.encryptedFolder);
+  saveDeviceConfig(config);
+  return true;
+}
+
 async function ensureCanonicalDriveLayout(config, options = {}) {
   const { writeMetadata = true } = options;
   const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
@@ -1505,6 +1572,7 @@ async function ensureCanonicalDriveLayout(config, options = {}) {
     return { changed: false, copiedPlain: false, copiedEncrypted: false };
   }
 
+  const renamedLegacy = await migrateLegacyRootFolder(config);
   await ensureRemoteFolder(remote, RAPSHEET_ROOT_FOLDER);
   const copiedPlain = hasEncryptedStorage(config)
     ? false
@@ -1528,7 +1596,7 @@ async function ensureCanonicalDriveLayout(config, options = {}) {
   }
   await ensureRemoteFolder(remote, RAPSHEET_CONFIG_FOLDER);
 
-  const changed = !usesCanonicalDriveLayout(config);
+  const changed = renamedLegacy || !usesCanonicalDriveLayout(config);
   if (changed) {
     config.googleDrive.plainFolder = RAPSHEET_FOLDER;
     config.googleDrive.encryptedFolder = RAPSHEET_ENCRYPTED_FOLDER;
@@ -2035,30 +2103,26 @@ function verifyRapsheetKey(config, key) {
 
 async function isWinFspInstalled() {
   if (process.platform !== "win32") return true;
+  if (winFspInstalledCached) return true;
   try {
     const service = await runCommand(
       "sc.exe",
       ["query", "WinFsp.Launcher"],
       { timeoutMs: 2500 },
     );
-    if (service.status === 0 && /STATE\s*:\s*\d+\s+RUNNING/i.test(service.stdout)) return true;
+    if (service.status === 0 && /STATE\s*:\s*\d+\s+RUNNING/i.test(service.stdout)) {
+      winFspInstalledCached = true;
+      return true;
+    }
   } catch {}
 
-  const registryPaths = ["HKLM:\\SOFTWARE\\WOW6432Node\\WinFsp", "HKLM:\\SOFTWARE\\WinFsp"];
-  for (const registryPath of registryPaths) {
-    try {
-      const result = await runCommand(
-        "powershell.exe",
-        ["-NoProfile", "-Command", `if (Test-Path '${registryPath}') { 'yes' }`],
-        { timeoutMs: 4000 },
-      );
-      if (result.stdout.trim() === "yes") return true;
-    } catch {}
-  }
   for (const key of ["HKLM\\SOFTWARE\\WOW6432Node\\WinFsp", "HKLM\\SOFTWARE\\WinFsp"]) {
     try {
       const result = await runCommand("reg.exe", ["query", key], { timeoutMs: 2500 });
-      if (result.status === 0) return true;
+      if (result.status === 0) {
+        winFspInstalledCached = true;
+        return true;
+      }
     } catch {}
   }
 
@@ -2067,15 +2131,6 @@ async function isWinFspInstalled() {
 
 async function remoteExists() {
   return (await listRcloneRemotes()).includes(RAPSHEET_REMOTE);
-}
-
-async function remoteFolderExists() {
-  return (
-    (await findRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_CONFIG_FOLDER)).ok ||
-    (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_NESTED_CONFIG_FOLDER)).ok ||
-    (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_RAPSHEET_CONFIG_FOLDER)).ok ||
-    (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_RAPSHEET_FOLDER)).ok
-  );
 }
 
 async function setupStatus(options = {}) {
@@ -2140,13 +2195,13 @@ async function setupStatus(options = {}) {
 
   const remotes = await listRcloneRemotes();
   const hasRemote = remotes.includes(RAPSHEET_REMOTE);
-  const folderReady = hasRemote ? await remoteFolderExists() : false;
   let remoteMetadataReady = false;
 
-  if (hasRemote && folderReady && !restartSetup) {
+  if (hasRemote && !restartSetup) {
     remoteMetadataReady = await syncRemoteSetupMetadataToLocal(config);
     if (remoteMetadataReady) config = loadDeviceConfig();
   }
+  const folderReady = hasRemote && (remoteMetadataReady || Boolean(config.googleDrive.setupPreparedAt));
 
   return {
     setupComplete: !restartSetup && hasCompletedSetup(config) && hasRemote && folderReady && winFspInstalled,
@@ -2275,12 +2330,9 @@ async function prepareGoogleDriveSetup() {
   config.googleDrive.cryptRemote = config.googleDrive.cryptRemote || RAPSHEET_CRYPT_REMOTE;
 
   try {
-    await ensureRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_ROOT_FOLDER);
-    await ensureRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_CONFIG_FOLDER);
-    await ensureRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_ENCRYPTED_FOLDER);
-    await cacheGoogleDriveRootFolderId(config);
-    const restored = await syncRemoteSetupMetadataToLocal(config);
-    if (!restored && (await hasUnrecognizedEncryptedStorage(RAPSHEET_REMOTE))) {
+    const rootEntries = await listRemoteRootEntries(RAPSHEET_REMOTE);
+    const restored = await syncRemoteSetupMetadataToLocal(config, rootEntries);
+    if (!restored && (await hasUnrecognizedEncryptedStorage(RAPSHEET_REMOTE, rootEntries))) {
       return {
         ok: false,
         message: "Existing encrypted Rapsheet data was found without usable setup metadata. It was left untouched.",
@@ -2627,6 +2679,23 @@ async function openMountedDrive(drive) {
   } catch {}
 }
 
+function cancelScheduledExplorerOpen() {
+  if (explorerOpenTimer) clearTimeout(explorerOpenTimer);
+  explorerOpenTimer = null;
+}
+
+function scheduleExplorerOpen(drive) {
+  cancelScheduledExplorerOpen();
+  const profileId = activeProfileId;
+  explorerOpenTimer = setTimeout(() => {
+    explorerOpenTimer = null;
+    if (activeProfileId === profileId && mountedDrive === drive && mountState.state === "mounted") {
+      void openMountedDrive(drive);
+    }
+  }, 500);
+  explorerOpenTimer.unref?.();
+}
+
 function hideMainWindowToTray() {
   if (!mainWindow) return;
   mainWindow.hide();
@@ -2804,7 +2873,7 @@ async function autoMountFromTrustedUsb() {
     });
     if (mainWindow && mainWindow.isVisible()) {
       showMainWindow();
-      openMountedDrive(mountInfo.drive);
+      scheduleExplorerOpen(mountInfo.drive);
     }
   } catch (error) {
     const message = formatRapsheetError(error, "Trusted USB auto-mount failed.");
@@ -2846,7 +2915,7 @@ function ciphertextSyncCommonArgs() {
 function remoteHistoryDir(config) {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
-  return `${googleDrivePath(remote, RAPSHEET_ROOT_FOLDER)}/rapsheet-history/${stamp}`;
+  return `${googleDrivePath(remote, vaultRootFolder(config))}/rapsheet-history/${stamp}`;
 }
 
 function getDirectoryState(dirPath) {
@@ -2951,6 +3020,7 @@ function startBackgroundSync() {
 async function lockAndSyncSession(config = loadDeviceConfig()) {
   if (inFlightLockPromise) return inFlightLockPromise;
 
+  cancelScheduledExplorerOpen();
   lockUnmountPromise = new Promise((resolve) => { finishLockUnmount = resolve; });
   inFlightLockPromise = (async () => {
     stopBackgroundSync();
@@ -3204,11 +3274,17 @@ async function startFixedDriveMount(config, drive) {
   proc.once("exit", (code, signal) => {
     mountExit = { code, signal };
     if (mountProcess === proc) {
+      const unexpected = mountState.state !== "locking" && mountState.state !== "syncing";
       mountProcess = null;
       mountedDrive = null;
       if (mountRcConnection === mountControl) mountRcConnection = null;
-      if (mountState.state !== "locking" && mountState.state !== "syncing") {
-        setMountState(code === 0 ? "idle" : "error", code === 0 ? "" : "AtherCrypt mount stopped unexpectedly.");
+      if (unexpected) {
+        cancelScheduledExplorerOpen();
+        setMountState("error", "AtherCrypt mount stopped unexpectedly.");
+        notifyRenderer("rapsheet:auto-mount-state", {
+          state: "error",
+          message: "AtherCrypt mount stopped unexpectedly. Local encrypted changes were preserved for recovery.",
+        });
       }
     }
   });
@@ -3273,6 +3349,7 @@ async function mountGoogleDrive(config) {
 }
 
 async function unmountGoogleDrive(options = {}) {
+  cancelScheduledExplorerOpen();
   const drive = mountedDrive;
   const proc = mountProcess;
 
@@ -3287,8 +3364,11 @@ async function unmountGoogleDrive(options = {}) {
   if (!options.force && isMountedDriveReady(drive)) {
     setMountState("locking", "Finishing local VFS writes.");
     await waitForVfsWrites();
-    try { await mountRcRequest("core/quit", {}, 3000); } catch {}
-    if (!(await waitForMountedDriveRelease(drive, 3000))) {
+    await Promise.race([
+      mountRcRequest("core/quit", {}, 3000).catch(() => {}),
+      wait(200),
+    ]);
+    if (!(await waitForMountedDriveRelease(drive, 5000))) {
       throw new Error("AtherCrypt drive is still in use. Close open files and retry locking.");
     }
   } else {
@@ -3572,7 +3652,7 @@ app.whenReady().then(() => {
       autoMountSuppressed = false;
       const sessionEndsAt = startSessionCountdown(currentSessionManualLockOnly);
       startBackgroundSync();
-      openMountedDrive(mountInfo.drive);
+      scheduleExplorerOpen(mountInfo.drive);
     } catch (error) {
       const message = formatRapsheetError(error, "Google Drive mount failed.");
       if (mountState.state !== "sync-pending") setMountState("error", message);
@@ -3630,6 +3710,7 @@ app.whenReady().then(() => {
     if (!drive || (requested && requested !== drive) || !isMountedDriveReady(drive)) {
       return { ok: false, message: "AtherCrypt is not mounted." };
     }
+    cancelScheduledExplorerOpen();
     await openMountedDrive(drive);
     return { ok: true };
   });

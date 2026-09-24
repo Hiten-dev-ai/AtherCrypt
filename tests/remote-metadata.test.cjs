@@ -3,6 +3,7 @@ const test = require("node:test");
 const { safeMetadataFolder, safeCryptRemoteName } = require("../electron/remote-metadata.cjs");
 
 test("remote metadata accepts canonical and legacy folder paths", () => {
+  assert.equal(safeMetadataFolder("AtherCrypt/rapsheet-encrypted", "fallback"), "AtherCrypt/rapsheet-encrypted");
   assert.equal(safeMetadataFolder("Rapsheet/rapsheet-encrypted", "fallback"), "Rapsheet/rapsheet-encrypted");
   assert.equal(safeMetadataFolder("rapsheet-encrypted", "fallback"), "rapsheet-encrypted");
   assert.equal(safeMetadataFolder("Rapsheet", "fallback"), "fallback");

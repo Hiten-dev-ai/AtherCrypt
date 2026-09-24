@@ -16,6 +16,7 @@ const requirePattern = (source, pattern, description) => {
 
 const packageJson = JSON.parse(read("package.json"));
 const mainSource = read("electron/main.cjs");
+const driveLayoutSource = read("electron/drive-layout.cjs");
 const installerSource = read("scripts/installer.nsh");
 
 if (packageJson.main !== "electron/main.cjs") failures.push("package.json must use electron/main.cjs as its only entry point.");
@@ -23,7 +24,8 @@ if (packageJson.build?.productName !== "AtherCrypt") failures.push("Windows prod
 if (packageJson.build?.appId !== "com.rapsheet.app") failures.push("Keep the existing app ID for NSIS upgrade compatibility.");
 if (fs.existsSync(path.join(root, "main.cjs"))) failures.push("Duplicate root main.cjs must not exist.");
 
-requireSource(mainSource, 'const RAPSHEET_ROOT_FOLDER = "Rapsheet";', "canonical Rapsheet Drive folder");
+requireSource(driveLayoutSource, 'const ROOT_FOLDER = "AtherCrypt";', "canonical AtherCrypt Drive folder");
+requireSource(driveLayoutSource, 'const LEGACY_ROOT_FOLDER = "Rapsheet";', "legacy Drive folder compatibility");
 requirePattern(mainSource, /"--vfs-cache-mode",\s*"full"/, "full VFS cache mode");
 if (mainSource.includes('"--network-mode"')) failures.push("The fixed-drive mount must not use --network-mode.");
 if (mainSource.includes("InterfaceType -eq 'USB'")) {
@@ -40,12 +42,15 @@ for (const required of [
   "electron/preload.cjs",
   "electron/profiles.cjs",
   "electron/remote-metadata.cjs",
+  "electron/drive-layout.cjs",
+  "tests/drive-layout.test.cjs",
   "tests/profiles.test.cjs",
   "tests/remote-metadata.test.cjs",
   "src/renderer/main.jsx",
   "resources/bin/win-arm64/rclone.exe",
   "resources/bin/win-x64/rclone.exe",
   "resources/installers/winfsp.msi",
+  "resources/icons/rapsheet-icon.png",
   ".github/workflows/ci.yml",
 ]) {
   requireFile(required);

@@ -86,7 +86,7 @@ async function main() {
     return status.diskCache && !status.diskCache.uploadsQueued && !status.diskCache.uploadsInProgress;
   }, 15000, "VFS write-back did not settle.");
   const dismountStartedAt = Date.now();
-  try { await rc(port, "core/quit"); } catch {}
+  await Promise.race([rc(port, "core/quit").catch(() => {}), wait(200)]);
   await until(async () => !fs.existsSync(`${drive}:\\`), 5000, "Local test drive did not unmount.");
   const dismountMs = Date.now() - dismountStartedAt;
   assert.equal(fs.readFileSync(path.join(source, "proof.txt"), "utf8"), "local VFS proof");
