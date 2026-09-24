@@ -5,6 +5,18 @@ const initialSetupComplete = initialSetupArg ? initialSetupArg.split("=").pop() 
 
 contextBridge.exposeInMainWorld("rapsheet", {
   initialSetupComplete,
+  profiles: {
+    list: () => ipcRenderer.invoke("profiles:list"),
+    create: (name) => ipcRenderer.invoke("profiles:create", name),
+    select: (id) => ipcRenderer.invoke("profiles:select", id),
+    rename: (id, name) => ipcRenderer.invoke("profiles:rename", id, name),
+    finishOnboarding: () => ipcRenderer.invoke("profiles:finish-onboarding"),
+    onChanged: (callback) => {
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on("rapsheet:profile-changed", listener);
+      return () => ipcRenderer.removeListener("rapsheet:profile-changed", listener);
+    },
+  },
   setup: {
     getStatus: (options) => ipcRenderer.invoke("setup:get-status", options),
     setRapsheetKey: (key) => ipcRenderer.invoke("setup:set-rapsheet-key", key),
@@ -25,11 +37,11 @@ contextBridge.exposeInMainWorld("rapsheet", {
   setSessionDuration: (minutes) => ipcRenderer.invoke("rapsheet:set-session-duration", minutes),
   getDeviceStatus: () => ipcRenderer.invoke("rapsheet:get-device-status"),
   getMountStatus: () => ipcRenderer.invoke("rapsheet:get-mount-status"),
-  unlock: (key) => ipcRenderer.invoke("rapsheet:unlock", key),
+  unlock: (key, options) => ipcRenderer.invoke("rapsheet:unlock", key, options),
   lockSession: () => ipcRenderer.invoke("rapsheet:lock-session"),
   openMountedDrive: (drive) => ipcRenderer.invoke("rapsheet:open-mounted-drive", drive),
   checkTrustedUsb: () => ipcRenderer.invoke("rapsheet:check-trusted-usb"),
-  getUsbKeyStatus: () => ipcRenderer.invoke("rapsheet:get-usb-key-status"),
+  getUsbKeyStatus: (options) => ipcRenderer.invoke("rapsheet:get-usb-key-status", options),
   removeUsbKey: (hash) => ipcRenderer.invoke("rapsheet:remove-usb-key", hash),
   onAutoMounted: (callback) => {
     const listener = (_event, payload) => callback(payload);
@@ -50,6 +62,16 @@ contextBridge.exposeInMainWorld("rapsheet", {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("rapsheet:session-expired", listener);
     return () => ipcRenderer.removeListener("rapsheet:session-expired", listener);
+  },
+  onDriveUnmounted: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("rapsheet:drive-unmounted", listener);
+    return () => ipcRenderer.removeListener("rapsheet:drive-unmounted", listener);
+  },
+  onSyncState: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("rapsheet:sync-state", listener);
+    return () => ipcRenderer.removeListener("rapsheet:sync-state", listener);
   },
   minimizeWindow: () => ipcRenderer.invoke("rapsheet:minimize-window"),
   closeWindow: () => ipcRenderer.invoke("rapsheet:close-window"),

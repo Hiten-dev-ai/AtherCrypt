@@ -7,6 +7,5 @@
 
 !macro customUnInstall
   Delete "$SMSTARTUP\Rapsheet.lnk"
-  RMDir /r "$APPDATA\Rapsheet"
-  RMDir /r "$LOCALAPPDATA\Rapsheet"
+  Delete "$SMSTARTUP\AtherCrypt.lnk"
 !macroend

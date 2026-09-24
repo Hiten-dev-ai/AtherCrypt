@@ -1,10 +1,29 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, powerMonitor } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, powerMonitor, session } = require("electron");
 const path = require("node:path");
 const os = require("node:os");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
+const net = require("node:net");
 const { fileURLToPath } = require("node:url");
+const {
+  LEGACY_PROFILE_ID,
+  profileDirectory,
+  loadCatalog,
+  addProfile,
+  selectProfile,
+  renameProfile,
+  finishOnboarding,
+  profileForUsbPayload,
+} = require("./profiles.cjs");
+const { safeMetadataFolder, safeCryptRemoteName } = require("./remote-metadata.cjs");
+
+const legacyUserData = path.join(app.getPath("appData"), "Rapsheet");
+const userData = fs.existsSync(legacyUserData) ? legacyUserData : path.join(app.getPath("appData"), "AtherCrypt");
+fs.mkdirSync(userData, { recursive: true });
+app.setPath("userData", userData);
+app.setPath("sessionData", userData);
+app.setName("AtherCrypt");
 
 const isDev = !app.isPackaged;
 const testMode = process.env.RAPSHEET_TEST_MODE === "1" || process.argv.includes("--test-mode");
@@ -20,8 +39,10 @@ let autoMounting = false;
 let autoLocking = false;
 let autoMountTimer = null;
 let autoMountSuppressed = false;
+let suppressedKeyRoots = new Set();
 let trustedUsbWasPresent = false;
 let currentSessionRequiresUsb = false;
+let currentSessionManualLockOnly = false;
 let sessionExpiryTimer = null;
 let sessionDeadline = 0;
 let sessionExpiryInProgress = false;
@@ -39,6 +60,15 @@ let localCiphertextStateAtMount = { count: -1, maxMtime: 0, totalSize: 0 };
 let activeTrustedUsbKeyPath = "";
 const usbIdentityCache = new Map();
 const usbIdentityLookupPromises = new Map();
+let observedKeyedUsbRoots = new Set();
+let profileCatalog = null;
+let activeProfileId = LEGACY_PROFILE_ID;
+let setupOperationInFlight = false;
+let unlockOperationInFlight = false;
+let backgroundSyncPromise = null;
+let lockUnmountPromise = null;
+let finishLockUnmount = null;
+let mountRcConnection = null;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
@@ -50,18 +80,20 @@ if (!gotSingleInstanceLock) {
 }
 
 const DEFAULT_MOUNT_DRIVE = "R:";
-const RAPSHEET_ROOT_FOLDER = "rapsheet";
+const RAPSHEET_ROOT_FOLDER = "Rapsheet";
 const LEGACY_RAPSHEET_FOLDER = "rapsheet";
 const LEGACY_RAPSHEET_CONFIG_FOLDER = "rapsheet-config";
+const LEGACY_NESTED_CONFIG_FOLDER = "rapsheet/config";
 const LEGACY_RAPSHEET_ENCRYPTED_FOLDER = "rapsheet-encrypted";
-const RAPSHEET_FOLDER = "rapsheet";
-const RAPSHEET_ENCRYPTED_FOLDER = "rapsheet-encrypted";
-const RAPSHEET_CONFIG_FOLDER = "rapsheet/config";
+const RAPSHEET_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet`;
+const RAPSHEET_ENCRYPTED_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet-encrypted`;
+const RAPSHEET_CONFIG_FOLDER = `${RAPSHEET_ROOT_FOLDER}/rapsheet-config`;
 const RAPSHEET_REMOTE_META = ".rapsheet.json";
 const RAPSHEET_REMOTE = "rapsheet_drive";
 const RAPSHEET_CRYPT_REMOTE = "rapsheet_secure";
-const DRIVE_LABEL = "RAPSHEET";
+const DRIVE_LABEL = "ATHERCRYPT";
 const RAPSHEET_KEY_ITERATIONS = 310_000;
+const NEW_RAPSHEET_KEY_ITERATIONS = 600_000;
 const CRYPT_KEY_ITERATIONS = 600_000;
 const MOUNT_READY_TIMEOUT_MS = 15_000;
 const GOOGLE_DRIVE_AUTH_TIMEOUT_MS = 120_000;
@@ -71,8 +103,9 @@ const USB_KEY_FILE = "rapsheet.key";
 const USB_KEY_TYPE = "rapsheet-usb-key";
 const USB_UNLOCK_TYPE = "rapsheet-crypt-unlock";
 const USB_UNLOCK_AAD = "rapsheet-usb-unlock-v1";
-const USB_DRIVE_SCAN_INTERVAL_MS = 500;
+const USB_DRIVE_SCAN_INTERVAL_MS = 1000;
 const USB_IDENTITY_CACHE_TTL_MS = 60_000;
+const REMOVABLE_DRIVE_CACHE_TTL_MS = 5_000;
 const SESSION_DURATION_MS = 60 * 60 * 1000;
 const BACKGROUND_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const CIPHERTEXT_SYNC_TIMEOUT_MS = 20 * 60 * 1000;
@@ -87,34 +120,40 @@ function stateDir() {
   return dir;
 }
 
+function profileStateDir(id = activeProfileId) {
+  const dir = profileDirectory(stateDir(), id);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 function privateRcloneConfigPath() {
-  return path.join(stateDir(), "rclone.conf");
+  return path.join(profileStateDir(), "rclone.conf");
 }
 
 function rcloneMountLogPath() {
-  return path.join(stateDir(), "rclone-mount.log");
+  return path.join(profileStateDir(), "rclone-mount.log");
 }
 
 function rcloneVfsCacheDir() {
-  const dir = path.join(stateDir(), "vfs-cache");
+  const dir = path.join(profileStateDir(), "vfs-cache");
   assertPathInsideState(dir);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function localSecureDir() {
-  const dir = path.join(stateDir(), "secure");
+  const dir = path.join(profileStateDir(), "secure");
   assertPathInsideState(dir);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function localSessionPath() {
-  return path.join(stateDir(), "local-session.json");
+  return path.join(profileStateDir(), "local-session.json");
 }
 
 function setupRestartPath() {
-  return path.join(stateDir(), "setup-restart.flag");
+  return path.join(profileStateDir(), "setup-restart.flag");
 }
 
 function setupRestartRequested() {
@@ -127,8 +166,8 @@ function clearSetupRestartRequest() {
   } catch {}
 }
 
-function deviceConfigPath() {
-  return path.join(stateDir(), "device.json");
+function deviceConfigPath(id = activeProfileId) {
+  return path.join(profileStateDir(id), "device.json");
 }
 
 function legacyDeviceConfigPath() {
@@ -274,6 +313,60 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function reserveLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+async function mountRcRequest(endpoint, body = {}, timeoutMs = 2500) {
+  const connection = mountRcConnection;
+  if (!connection) throw new Error("Mount control is not available.");
+  const response = await fetch(`http://127.0.0.1:${connection.port}/${endpoint}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${connection.user}:${connection.password}`).toString("base64")}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`Mount control returned HTTP ${response.status}.`);
+  return response.json();
+}
+
+async function waitForMountControl(timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await mountRcRequest("core/pid", {}, 600);
+      return true;
+    } catch {
+      await wait(100);
+    }
+  }
+  return false;
+}
+
+async function waitForVfsWrites(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const status = await mountRcRequest("vfs/stats", {}, 1500);
+    const cache = status.diskCache;
+    if (cache?.erroredFiles || cache?.outOfSpace) {
+      throw new Error("VFS has unfinished file errors. Keep the Drive mounted and resolve them before locking.");
+    }
+    if (cache && !cache.uploadsQueued && !cache.uploadsInProgress) return;
+    await wait(150);
+  }
+  throw new Error("VFS is still writing files. Close open files and retry locking.");
+}
+
 function setMountState(state, message = "") {
   mountState = { state, message };
 }
@@ -305,13 +398,14 @@ async function expireSession() {
   if (sessionExpiryInProgress || !mountedDrive) return;
   sessionExpiryInProgress = true;
   clearSessionCountdown();
-  autoMountSuppressed = true;
+  suppressAutoMountUntilUsbChange();
   try {
     await lockAndSyncSession(loadDeviceConfig());
     notifyRenderer("rapsheet:session-expired", { message: "Session expired." });
   } catch (error) {
     notifyRenderer("rapsheet:session-expired", {
-      message: error instanceof Error ? error.message : "Rapsheet session expired.",
+      message: error instanceof Error ? error.message : "AtherCrypt session expired.",
+      pendingSync: fs.existsSync(localSessionPath()),
     });
   } finally {
     sessionExpiryInProgress = false;
@@ -353,7 +447,7 @@ async function getDeviceStatus() {
 
 function freshDeviceConfig() {
   return {
-    name: "Rapsheet USB",
+    name: "AtherCrypt USB",
     version: 1,
     testModeCreated: testMode,
     installedMode: false,
@@ -403,16 +497,22 @@ async function listRcloneRemotes() {
     .filter(Boolean);
 }
 
-function loadDeviceConfig() {
+function loadDeviceConfig(profileId = activeProfileId) {
   let rawConfig = {};
-
-  try {
-    rawConfig = JSON.parse(fs.readFileSync(deviceConfigPath(), "utf8"));
-  } catch {
+  const configPath = deviceConfigPath(profileId);
+  if (fs.existsSync(configPath)) {
     try {
-      rawConfig = JSON.parse(fs.readFileSync(legacyDeviceConfigPath(), "utf8"));
+      rawConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
     } catch {
-      rawConfig = {};
+      throw new Error("Drive configuration is unreadable. The original file was not changed.");
+    }
+  } else {
+    if (profileId === LEGACY_PROFILE_ID) {
+      try {
+        rawConfig = JSON.parse(fs.readFileSync(legacyDeviceConfigPath(), "utf8"));
+      } catch {
+        rawConfig = {};
+      }
     }
   }
 
@@ -440,7 +540,7 @@ function loadDeviceConfig() {
   }
 
   return {
-    name: rawConfig.name ?? "Rapsheet USB",
+    name: rawConfig.name ?? "AtherCrypt USB",
     version: rawConfig.version ?? 1,
     testModeCreated: rawConfig.testModeCreated ?? testMode,
     installedMode: Boolean(rawConfig.installedMode),
@@ -475,16 +575,128 @@ function loadDeviceConfig() {
   };
 }
 
-function saveDeviceConfig(config) {
-  const manifestPath = deviceConfigPath();
-  fs.writeFileSync(manifestPath, JSON.stringify(config, null, 2), "utf8");
+function saveDeviceConfig(config, profileId = activeProfileId) {
+  const manifestPath = deviceConfigPath(profileId);
+  const temporary = `${manifestPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(config, null, 2), { mode: 0o600 });
+    fs.renameSync(temporary, manifestPath);
+  } finally {
+    try { fs.rmSync(temporary, { force: true }); } catch {}
+  }
+}
+
+function suppressAutoMountUntilUsbChange() {
+  autoMountSuppressed = true;
+  suppressedKeyRoots = new Set(driveRootsWithUsbKeyFiles());
+}
+
+function usbChangedSinceSuppression() {
+  const roots = new Set(driveRootsWithUsbKeyFiles());
+  if (roots.size !== suppressedKeyRoots.size || [...roots].some((root) => !suppressedKeyRoots.has(root))) {
+    autoMountSuppressed = false;
+    suppressedKeyRoots = new Set();
+    return true;
+  }
+  return false;
+}
+
+function driveProfilesStatus() {
+  return {
+    activeId: activeProfileId,
+    onboardingComplete: Boolean(profileCatalog.onboardingComplete),
+    profiles: profileCatalog.profiles.map((profile) => {
+      const profilePath = profileDirectory(stateDir(), profile.id);
+      let ready = false;
+      let configurationError = false;
+      try {
+        const config = loadDeviceConfig(profile.id);
+        ready = hasCompletedSetup(config) && fs.existsSync(path.join(profilePath, "rclone.conf"));
+      } catch {
+        configurationError = true;
+      }
+      return {
+        id: profile.id,
+        name: profile.name,
+        ready,
+        configurationError,
+        pendingSync: fs.existsSync(path.join(profilePath, "local-session.json")),
+      };
+    }),
+  };
+}
+
+function assertProfileCanChange(options = {}) {
+  if (
+    mountedDrive || mountProcess || autoMounting || autoLocking || inFlightMountPromise ||
+    inFlightLockPromise || backgroundSyncRunning || setupOperationInFlight ||
+    (unlockOperationInFlight && !options.duringUnlock) || googleDriveAuthProc
+  ) {
+    throw new Error("Lock the current Drive and wait for sync before switching Drives.");
+  }
+  if (fs.existsSync(localSessionPath())) {
+    throw new Error("This Drive has encrypted changes pending sync. Unlock and lock it successfully before switching.");
+  }
+}
+
+function activateDriveProfile(id, options = {}) {
+  if (id === activeProfileId) return driveProfilesStatus();
+  assertProfileCanChange(options);
+  loadDeviceConfig(id);
+  profileCatalog = selectProfile(stateDir(), profileCatalog, id);
+  activeProfileId = profileCatalog.activeId;
+  ensureDeviceLayout();
+  trustedUsbWasPresent = false;
+  activeTrustedUsbKeyPath = "";
+  if (!options.automatic) suppressAutoMountUntilUsbChange();
+  setMountState("idle");
+  const status = driveProfilesStatus();
+  notifyRenderer("rapsheet:profile-changed", status);
+  return status;
+}
+
+function createDriveProfile(name) {
+  assertProfileCanChange();
+  profileCatalog = addProfile(stateDir(), profileCatalog, name);
+  activeProfileId = profileCatalog.activeId;
+  ensureDeviceLayout();
+  trustedUsbWasPresent = false;
+  activeTrustedUsbKeyPath = "";
+  suppressAutoMountUntilUsbChange();
+  setMountState("idle");
+  const status = driveProfilesStatus();
+  notifyRenderer("rapsheet:profile-changed", status);
+  return status;
+}
+
+function renameDriveProfile(id, name) {
+  profileCatalog = renameProfile(stateDir(), profileCatalog, id, name);
+  const status = driveProfilesStatus();
+  notifyRenderer("rapsheet:profile-changed", status);
+  return status;
+}
+
+function completeDriveOnboarding() {
+  if (!hasLocalSetupReady()) throw new Error("Finish setup for the selected Drive first.");
+  profileCatalog = finishOnboarding(stateDir(), profileCatalog);
+  return driveProfilesStatus();
+}
+
+async function runProfileAction(action) {
+  if (setupOperationInFlight) return { ok: false, message: "Another Drive operation is in progress." };
+  setupOperationInFlight = true;
+  try {
+    return await action();
+  } finally {
+    setupOperationInFlight = false;
+  }
 }
 
 function assertPathInsideState(targetPath) {
   const stateRoot = path.resolve(stateDir());
   const resolved = path.resolve(targetPath);
   if (resolved !== stateRoot && !resolved.startsWith(`${stateRoot}${path.sep}`)) {
-    throw new Error(`Refusing to use path outside Rapsheet state: ${resolved}`);
+    throw new Error(`Refusing to use path outside AtherCrypt state: ${resolved}`);
   }
 }
 
@@ -516,7 +728,7 @@ function validateDriveConfig(config) {
   }
 
   if (!config.googleDrive.remote) {
-    throw new Error("No rclone remote configured. Connect Google Drive from Rapsheet setup.");
+    throw new Error("No rclone remote configured. Connect Google Drive from AtherCrypt setup.");
   }
 }
 
@@ -537,12 +749,6 @@ function isDriveFolderAncestor(parent, child) {
   const normalizedParent = normalizeDriveFolder(parent).toLowerCase();
   const normalizedChild = normalizeDriveFolder(child).toLowerCase();
   return Boolean(normalizedParent && normalizedChild.startsWith(`${normalizedParent}/`));
-}
-
-function safeMetadataFolder(folder, fallback) {
-  const normalized = normalizeDriveFolder(folder);
-  if (!normalized || sameDriveFolder(normalized, RAPSHEET_ROOT_FOLDER)) return fallback;
-  return normalized;
 }
 
 function usesCanonicalDriveLayout(config) {
@@ -616,7 +822,7 @@ function formatRapsheetError(raw, fallback = "An unexpected error occurred.") {
     lower.includes("failed to authenticate") ||
     lower.includes("cipher:")
   ) {
-    return "Invalid Rapsheet key or corrupted encrypted data.";
+    return "Invalid AtherCrypt key or corrupted encrypted data.";
   }
   if (lower.includes("timed out") || lower.includes("timeout")) {
     return "The operation timed out. Please try again.";
@@ -782,14 +988,15 @@ function hasValidKeyMaterial(security) {
     typeof security?.rapsheetKeyHash === "string" &&
     /^[a-f0-9]{64}$/i.test(security.rapsheetKeyHash) &&
     Number.isInteger(Number(security?.rapsheetKeyIterations)) &&
-    Number(security.rapsheetKeyIterations) >= 100000
+    Number(security.rapsheetKeyIterations) >= 100000 &&
+    Number(security.rapsheetKeyIterations) <= 2000000
   );
 }
 
 function normalizedUsbKeyHashes(security) {
   const hashes = Array.isArray(security?.usbKeyHashes) ? [...security.usbKeyHashes] : [];
   if (security?.usbKeyHash) hashes.push(security.usbKeyHash);
-  return [...new Set(hashes.filter((hash) => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)).map((hash) => hash.toLowerCase()))];
+  return [...new Set(hashes.filter((hash) => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash)).map((hash) => hash.toLowerCase()))].slice(0, MAX_USB_KEYS);
 }
 
 function hashListContains(hashes, candidate) {
@@ -807,6 +1014,13 @@ function hashListContains(hashes, candidate) {
 
 function sha256Hex(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function vaultFingerprint(config) {
+  const salt = config?.security?.cryptSalt;
+  const keyHash = config?.security?.rapsheetKeyHash;
+  if (!/^[a-f0-9]{32}$/i.test(salt || "") || !/^[a-f0-9]{64}$/i.test(keyHash || "")) return "";
+  return sha256Hex(`${salt.toLowerCase()}:${keyHash.toLowerCase()}`);
 }
 
 function safeTimingEqualHex(left, right) {
@@ -856,14 +1070,14 @@ async function usbDriveIdentity(root, options = {}) {
   if (existingLookup && !options.force) return existingLookup;
 
   const lookup = (async () => {
-    const attempts = options.settle ? 5 : 1;
-    const attemptTimeoutMs = 8000;
+    const attempts = options.settle ? 3 : 1;
+    const attemptTimeoutMs = 4000;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const script = [
         `$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${letter}:'" -ErrorAction SilentlyContinue`,
         "$serial = $null; $fs = $null; $size = $null",
         "if ($disk) { $serial = $disk.VolumeSerialNumber; $fs = $disk.FileSystem; $size = [string]$disk.Size }",
-        `else { $vol = Get-Volume -DriveLetter '${letter}' -ErrorAction SilentlyContinue; if ($vol) { $fs = $vol.FileSystemType; $size = [string]$vol.Size } }`,
+        `if (-not $serial -or -not $size) { $volume = Get-CimInstance Win32_Volume -Filter "DriveLetter='${letter}:'" -ErrorAction SilentlyContinue; if ($volume) { if (-not $serial -and $volume.SerialNumber) { $serial = '{0:X8}' -f [uint32]$volume.SerialNumber }; if (-not $fs) { $fs = $volume.FileSystem }; if (-not $size) { $size = [string]$volume.Capacity } } }`,
         "[PSCustomObject]@{ VolumeSerialNumber = $serial; FileSystem = $fs; Size = $size } | ConvertTo-Json -Compress",
       ].join("\n");
       const result = await runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { timeoutMs: attemptTimeoutMs });
@@ -894,7 +1108,7 @@ async function usbDriveIdentity(root, options = {}) {
         } catch {}
       }
 
-      if (attempt < attempts - 1) await wait(600);
+      if (attempt < attempts - 1) await wait(300);
     }
 
     return null;
@@ -1008,6 +1222,12 @@ function readCryptRemoteConfig(config) {
 }
 
 function writeRcloneConfigSection(sectionName, values) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(sectionName)) {
+    throw new Error("Invalid rclone remote name.");
+  }
+  if (Object.values(values).some((value) => /[\x00\r\n]/.test(String(value)))) {
+    throw new Error("Invalid rclone remote configuration value.");
+  }
   const configPath = privateRcloneConfigPath();
   const lines = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8").split(/\r?\n/) : [];
   const nextLines = [];
@@ -1054,8 +1274,14 @@ function ensureCryptRemoteFromStoredConfig(config, bundle) {
   if (!bundle || bundle.type !== USB_UNLOCK_TYPE || bundle.version !== 1 || !bundle.password || !bundle.password2) {
     throw new Error("USB key unlock data is invalid.");
   }
+  if (bundle.vaultId && bundle.vaultId !== vaultFingerprint(config)) {
+    throw new Error("USB key belongs to another encrypted Drive.");
+  }
+  if (!bundle.vaultId && bundle.profileId && bundle.profileId !== activeProfileId) {
+    throw new Error("USB key belongs to another Drive profile.");
+  }
   if (!safeTimingEqualHex(bundle.rapsheetKeyHash, config.security.rapsheetKeyHash)) {
-    throw new Error("USB key belongs to a different Rapsheet key.");
+    throw new Error("USB key belongs to a different AtherCrypt key.");
   }
   if (!safeTimingEqualHex(bundle.cryptSalt, config.security.cryptSalt)) {
     throw new Error("USB key belongs to different encrypted storage.");
@@ -1109,7 +1335,7 @@ function applyRemoteSetupMetadata(config, metadata) {
     RAPSHEET_FOLDER,
   );
   config.googleDrive.encryptedFolder = safeMetadataFolder(metadata.googleDrive?.encryptedFolder, RAPSHEET_ENCRYPTED_FOLDER);
-  config.googleDrive.cryptRemote = metadata.googleDrive?.cryptRemote || RAPSHEET_CRYPT_REMOTE;
+  config.googleDrive.cryptRemote = safeCryptRemoteName(metadata.googleDrive?.cryptRemote, RAPSHEET_CRYPT_REMOTE);
   config.googleDrive.encryptionMode = metadata.googleDrive?.encryptionMode || "";
   config.googleDrive.migrationCompletedAt = metadata.googleDrive?.migrationCompletedAt || "";
   config.googleDrive.setupPreparedAt = new Date().toISOString();
@@ -1143,6 +1369,7 @@ async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHE
   const paths = [
     remoteSetupMetadataPath(remote, folder),
     remoteSetupMetadataPath(remote, RAPSHEET_CONFIG_FOLDER),
+    remoteSetupMetadataPath(remote, LEGACY_NESTED_CONFIG_FOLDER),
     remoteSetupMetadataPath(remote, LEGACY_RAPSHEET_CONFIG_FOLDER),
     legacyRemoteSetupMetadataPath(remote, LEGACY_RAPSHEET_FOLDER),
   ];
@@ -1159,6 +1386,15 @@ async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHE
 async function syncRemoteSetupMetadataToLocal(config = loadDeviceConfig()) {
   const metadata = await readRemoteSetupMetadata(config.googleDrive.remote || RAPSHEET_REMOTE);
   if (!metadata) return false;
+  const incomingVaultId = vaultFingerprint({ security: metadata.security });
+  if (incomingVaultId && profileCatalog) {
+    const duplicate = profileCatalog.profiles.find((profile) =>
+      profile.id !== activeProfileId && vaultFingerprint(loadDeviceConfig(profile.id)) === incomingVaultId,
+    );
+    if (duplicate) {
+      throw new Error(`This encrypted Drive is already connected as ${duplicate.name}. Select it in Drive Manager.`);
+    }
+  }
   const applied = applyRemoteSetupMetadata(config, metadata);
   return applied;
 }
@@ -1199,10 +1435,10 @@ async function resetLocalSetupForUnrecognizedDrive(config) {
 
 async function writeRemoteSetupMetadata(config) {
   if (!hasRapsheetKey(config)) {
-    throw new Error("Set a Rapsheet key before writing setup metadata.");
+    throw new Error("Set an AtherCrypt key before writing setup metadata.");
   }
 
-  const tempPath = path.join(stateDir(), "remote-setup.json");
+  const tempPath = path.join(profileStateDir(), "remote-setup.json");
   const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
   await ensureRemoteFolder(remote, RAPSHEET_CONFIG_FOLDER);
   const remotePath = remoteSetupMetadataPath(remote, RAPSHEET_CONFIG_FOLDER);
@@ -1211,7 +1447,7 @@ async function writeRemoteSetupMetadata(config) {
   try {
     const result = await runRclone(["copyto", tempPath, remotePath], { timeoutMs: 30000 });
     if (result.status !== 0) {
-      throw new Error(rcloneFailureMessage(result, `Could not write Rapsheet metadata: ${remotePath}`));
+      throw new Error(rcloneFailureMessage(result, `Could not write AtherCrypt metadata: ${remotePath}`));
     }
   } finally {
     try {
@@ -1308,7 +1544,7 @@ async function ensureCanonicalDriveLayout(config, options = {}) {
 
 async function removableDriveRoots(options = {}) {
   if (process.platform !== "win32") return [];
-  const maxAgeMs = options.force ? 0 : USB_DRIVE_SCAN_INTERVAL_MS;
+  const maxAgeMs = options.force ? 0 : REMOVABLE_DRIVE_CACHE_TTL_MS;
   if (Date.now() - removableDriveScanCache.checkedAt < maxAgeMs) {
     return removableDriveScanCache.roots;
   }
@@ -1336,33 +1572,9 @@ async function removableDriveRoots(options = {}) {
 async function removableDriveRootsOnce() {
   if (process.platform !== "win32") return [];
 
-  const fastLetters = [];
-  const candidateLetters = ["D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
-  for (const letter of candidateLetters) {
-    const root = `${letter}:\\`;
-    try {
-      if (fs.existsSync(path.join(root, USB_KEY_FILE)) || fs.existsSync(root)) {
-        fastLetters.push(root);
-      }
-    } catch {}
-  }
-  if (fastLetters.length > 0) {
-    return fastLetters;
-  }
-
   try {
     const script = [
       "$roots = @(Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=2\" -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.DeviceID)\\\" })",
-      "if (!$roots.Count) {",
-      "  $usbDisks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceType -eq 'USB' } | ForEach-Object { $_.DeviceID })",
-      "  foreach ($disk in $usbDisks) {",
-      "    $parts = @(Get-CimInstance -Query \"ASSOCIATORS OF {$disk} WHERE AssocClass = Win32_DiskDriveToDiskPartition\" -ErrorAction SilentlyContinue)",
-      "    foreach ($part in $parts) {",
-      "      $logicals = @(Get-CimInstance -Query \"ASSOCIATORS OF {$($part.DeviceID)} WHERE AssocClass = Win32_LogicalDiskToPartition\" -ErrorAction SilentlyContinue)",
-      "      foreach ($logical in $logicals) { if ($logical.DeviceID) { $roots += \"$($logical.DeviceID)\\\" } }",
-      "    }",
-      "  }",
-      "}",
       "if (!$roots.Count) { $roots = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object DriveType -eq Removable | ForEach-Object { if ($_.DriveLetter) { \"$($_.DriveLetter):\\\" } }) }",
       "$roots | Sort-Object -Unique",
     ].join("\n");
@@ -1374,6 +1586,17 @@ async function removableDriveRootsOnce() {
   } catch {
     return [];
   }
+}
+
+function driveRootsWithUsbKeyFiles() {
+  const roots = [];
+  for (const letter of "DEFGHIJKLMNOPQRSTUVWXYZ") {
+    const root = `${letter}:\\`;
+    try {
+      if (fs.existsSync(path.join(root, USB_KEY_FILE))) roots.push(root);
+    } catch {}
+  }
+  return roots;
 }
 
 async function hasRegisteredUsbKey(config) {
@@ -1402,7 +1625,7 @@ async function hasTrustedUsbKey(config) {
   return false;
 }
 
-async function readUsbKey(root) {
+async function readUsbKey(root, options = {}) {
   const normalizedRoot = normalizeUsbRoot(root);
   if (!normalizedRoot) return null;
   const keyPath = path.join(normalizedRoot, USB_KEY_FILE);
@@ -1410,7 +1633,10 @@ async function readUsbKey(root) {
     const payload = JSON.parse(fs.readFileSync(keyPath, "utf8"));
     const secret = String(payload.secret ?? "");
     if (payload.type !== USB_KEY_TYPE || payload.version !== 2 || !/^[a-f0-9]{64}$/i.test(secret)) return null;
-    const identity = await usbDriveIdentity(normalizedRoot);
+    const identity = await usbDriveIdentity(normalizedRoot, {
+      force: Boolean(options.force),
+      settle: Boolean(options.settle || options.force),
+    });
     const driveIdentityHash = String(payload.driveIdentityHash || "");
     const driveIdentityVerified =
       /^[a-f0-9]{64}$/i.test(driveIdentityHash) &&
@@ -1420,6 +1646,7 @@ async function readUsbKey(root) {
       root: normalizedRoot,
       keyPath,
       payload,
+      profileId: profileForUsbPayload(profileCatalog, payload, (id) => vaultFingerprint(loadDeviceConfig(id))),
       identity,
       driveIdentityHash,
       driveIdentityVerified,
@@ -1435,18 +1662,51 @@ async function readUsbKey(root) {
 async function registeredUsbKeys(config, options = {}) {
   const trustedHashes = normalizedUsbKeyHashes(config.security);
   if (!trustedHashes.length) return [];
+  const keyedRoots = driveRootsWithUsbKeyFiles();
+  const newlyObserved = keyedRoots.some((root) => !observedKeyedUsbRoots.has(root));
+  observedKeyedUsbRoots = new Set(keyedRoots);
+  if (!keyedRoots.length) return [];
+  if (newlyObserved) removableDriveScanCache.checkedAt = 0;
+  const removableRoots = await removableDriveRoots({ force: Boolean(options.force) });
   const keys = [];
-  for (const root of await removableDriveRoots(options)) {
-    const key = await readUsbKey(root);
+  for (const root of keyedRoots) {
+    if (!removableRoots.includes(root)) continue;
+    const key = await readUsbKey(root, options);
     if (!key || !hashListContains(trustedHashes, key.hash) || !key.driveIdentityVerified) continue;
+    if ((key.payload.vaultId || key.payload.profileId) && key.profileId !== activeProfileId) continue;
     keys.push(key);
   }
   return keys;
 }
 
+function trustedProfileForKey(key) {
+  if (!key?.driveIdentityVerified) return null;
+  if ((key.payload.vaultId || key.payload.profileId) && !key.profileId) return null;
+  const matches = profileCatalog.profiles.filter((profile) => {
+    if (key.profileId && profile.id !== key.profileId) return false;
+    const config = loadDeviceConfig(profile.id);
+    return hasCompletedSetup(config) && hashListContains(normalizedUsbKeyHashes(config.security), key.hash);
+  });
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+async function insertedTrustedProfile() {
+  const roots = driveRootsWithUsbKeyFiles();
+  if (!roots.length) return null;
+  const removableRoots = await removableDriveRoots();
+  const matches = [];
+  for (const root of roots) {
+    if (!removableRoots.includes(root)) continue;
+    const key = await readUsbKey(root);
+    const profileId = trustedProfileForKey(key);
+    if (profileId) matches.push(profileId);
+  }
+  return matches.includes(activeProfileId) ? activeProfileId : matches[0] || null;
+}
+
 async function portableUsbUnlock(config, detectedKeys = null) {
   const keys = Array.isArray(detectedKeys) ? detectedKeys : await registeredUsbKeys(config, { settle: true });
-  if (!keys.length) return { ok: false, message: "Rapsheet key not detected. Reinsert the USB key and try again." };
+  if (!keys.length) return { ok: false, message: "AtherCrypt key not detected. Reinsert the USB key and try again." };
 
   for (const key of keys) {
     if (!key.payload.unlock) continue;
@@ -1475,16 +1735,18 @@ async function ensureCryptRemoteFromTrustedUsb(config, detectedKeys = null) {
   }
 }
 
-async function usbKeyManagerStatus() {
+async function usbKeyManagerStatus(options = {}) {
   const config = loadDeviceConfig();
   const trustedHashes = normalizedUsbKeyHashes(config.security);
   const localCryptReady = hasLocalCryptRemoteConfig(config);
-  const removableDrives = await removableDriveRoots();
-  const insertedKeys = [];
-  for (const root of removableDrives) {
-    const key = await readUsbKey(root);
-    if (key?.hash) insertedKeys.push({ root, key });
-  }
+  const includeDrives = Boolean(options && options.includeDrives);
+  const removableDrives = includeDrives
+    ? await removableDriveRoots({ force: Boolean(options.force) })
+    : removableDriveScanCache.roots;
+  const insertedKeys = (await registeredUsbKeys(config, { settle: Boolean(options.force) })).map((key) => ({
+    root: key.root,
+    key,
+  }));
 
   const keys = trustedHashes.map((hash, index) => {
     const insertedKey = insertedKeys.find(
@@ -1505,6 +1767,7 @@ async function usbKeyManagerStatus() {
 
   return {
     ok: true,
+    profileId: activeProfileId,
     maxKeys: MAX_USB_KEYS,
     keyCount: trustedHashes.length,
     keys,
@@ -1588,7 +1851,7 @@ function deriveCryptPassword(key, saltHex, label, iterations = CRYPT_KEY_ITERATI
 }
 
 function cryptRemoteName(config) {
-  return config.googleDrive.cryptRemote || RAPSHEET_CRYPT_REMOTE;
+  return safeCryptRemoteName(config.googleDrive.cryptRemote, RAPSHEET_CRYPT_REMOTE);
 }
 
 function encryptedStoragePath(config) {
@@ -1632,7 +1895,7 @@ async function ensureCryptRemote(config, key) {
   );
 
   if (result.status !== 0) {
-    throw new Error(rcloneFailureMessage(result, "Could not configure encrypted Rapsheet storage."));
+    throw new Error(rcloneFailureMessage(result, "Could not configure encrypted AtherCrypt storage."));
   }
 }
 
@@ -1681,13 +1944,13 @@ async function migratePlainStorageToEncrypted(config, key) {
 }
 
 async function setRapsheetKey(key) {
-  if (typeof key !== "string" || key.length < 8) {
-    return { ok: false, message: "Rapsheet key must be at least 8 characters." };
+  if (typeof key !== "string" || key.length < 12) {
+    return { ok: false, message: "AtherCrypt key must be at least 12 characters." };
   }
 
   const existingConfig = loadDeviceConfig();
   if (hasRapsheetKey(existingConfig)) {
-    return { ok: false, message: "A Rapsheet key already exists. Unlock it instead of replacing it." };
+    return { ok: false, message: "An AtherCrypt key already exists. Unlock it instead of replacing it." };
   }
 
   if (!(await remoteExists())) {
@@ -1697,7 +1960,7 @@ async function setRapsheetKey(key) {
   try {
     await ensureRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_CONFIG_FOLDER);
   } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : "Could not prepare Rapsheet metadata folder." };
+    return { ok: false, message: error instanceof Error ? error.message : "Could not prepare AtherCrypt metadata folder." };
   }
 
   const config = existingConfig;
@@ -1712,16 +1975,16 @@ async function setRapsheetKey(key) {
   config.googleDrive.migrationCompletedAt = "";
   config.mount.windowsDrive = DEFAULT_MOUNT_DRIVE;
   config.security.rapsheetKeySalt = salt;
-  config.security.rapsheetKeyIterations = RAPSHEET_KEY_ITERATIONS;
-  config.security.rapsheetKeyHash = hashRapsheetKey(key, salt, RAPSHEET_KEY_ITERATIONS);
+  config.security.rapsheetKeyIterations = NEW_RAPSHEET_KEY_ITERATIONS;
+  config.security.rapsheetKeyHash = hashRapsheetKey(key, salt, NEW_RAPSHEET_KEY_ITERATIONS);
   ensureCryptSalt(config);
   saveDeviceConfig(config);
 
   try {
     await writeRemoteSetupMetadata(config);
-    return { ok: true, message: "Rapsheet key saved to Drive." };
+    return { ok: true, message: "AtherCrypt key saved to Drive." };
   } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : "Could not save Rapsheet metadata to Drive." };
+    return { ok: false, message: error instanceof Error ? error.message : "Could not save AtherCrypt metadata to Drive." };
   }
 }
 
@@ -1753,7 +2016,7 @@ async function encryptStorageWithRapsheetKey(key) {
 }
 
 function verifyRapsheetKey(config, key) {
-  if (!hasRapsheetKey(config)) return { ok: false, message: "Rapsheet key has not been set." };
+  if (!hasRapsheetKey(config)) return { ok: false, message: "AtherCrypt key has not been set." };
   if (typeof key !== "string" || key.length < 8) {
     return { ok: false, message: "Key must be at least 8 characters." };
   }
@@ -1764,7 +2027,7 @@ function verifyRapsheetKey(config, key) {
     "hex",
   );
   if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
-    return { ok: false, message: "Invalid Rapsheet key." };
+    return { ok: false, message: "Invalid AtherCrypt key." };
   }
 
   return { ok: true };
@@ -1809,6 +2072,7 @@ async function remoteExists() {
 async function remoteFolderExists() {
   return (
     (await findRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_CONFIG_FOLDER)).ok ||
+    (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_NESTED_CONFIG_FOLDER)).ok ||
     (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_RAPSHEET_CONFIG_FOLDER)).ok ||
     (await findRemoteFolder(RAPSHEET_REMOTE, LEGACY_RAPSHEET_FOLDER)).ok
   );
@@ -2023,14 +2287,12 @@ async function prepareGoogleDriveSetup() {
       };
     }
     const preparedConfig = restored ? loadDeviceConfig() : await resetLocalSetupForUnrecognizedDrive(config);
-    if (!restored) {
-      await ensureRemoteFolder(RAPSHEET_REMOTE, RAPSHEET_FOLDER);
-    }
+    await ensureCanonicalDriveLayout(preparedConfig, { writeMetadata: restored });
     preparedConfig.googleDrive.setupPreparedAt = new Date().toISOString();
     saveDeviceConfig(preparedConfig);
     return {
       ok: true,
-      message: restored ? "Existing Rapsheet storage found in Drive." : "Google Drive is ready for a new Rapsheet key.",
+      message: restored ? "Existing encrypted storage found in Drive." : "Google Drive is ready for a new AtherCrypt key.",
       restored,
     };
   } catch (error) {
@@ -2073,11 +2335,18 @@ async function installUsbKey(targetDrive) {
 
   const trustedHashes = normalizedUsbKeyHashes(config.security);
   const previousUsbKey = await readUsbKey(driveRoot);
+  const existingKeyPath = path.join(driveRoot, USB_KEY_FILE);
+  if (fs.existsSync(existingKeyPath) && !previousUsbKey) {
+    return { ok: false, message: "This USB already has an unreadable key file. It was not overwritten." };
+  }
   const previousUsbHash = previousUsbKey?.hash || "";
   const replacingAllowedDriveKey =
     previousUsbHash && previousUsbKey?.driveIdentityVerified ? hashListContains(trustedHashes, previousUsbHash) : false;
+  if (previousUsbKey && !replacingAllowedDriveKey) {
+    return { ok: false, message: "This USB key belongs to another Drive. Select that Drive or use another USB." };
+  }
   if (trustedHashes.length >= MAX_USB_KEYS && !replacingAllowedDriveKey) {
-    return { ok: false, message: `Rapsheet supports up to ${MAX_USB_KEYS} USB keys. Remove one before adding another.` };
+    return { ok: false, message: `AtherCrypt supports up to ${MAX_USB_KEYS} USB keys. Remove one before adding another.` };
   }
 
   const identity = await usbDriveIdentity(driveRoot, { force: true, settle: true });
@@ -2087,7 +2356,7 @@ async function installUsbKey(targetDrive) {
 
   const cryptConfig = readCryptRemoteConfig(config);
   if (!cryptConfig) {
-    return { ok: false, message: "Unlock Rapsheet with your password once, then rekey this USB." };
+    return { ok: false, message: "Unlock AtherCrypt with your password once, then rekey this USB." };
   }
 
   const keyPath = path.join(driveRoot, USB_KEY_FILE);
@@ -2096,6 +2365,7 @@ async function installUsbKey(targetDrive) {
   const unlockBundle = {
     type: USB_UNLOCK_TYPE,
     version: 1,
+    vaultId: vaultFingerprint(config),
     createdAt,
     cryptSalt: config.security.cryptSalt || "",
     rapsheetKeyHash: config.security.rapsheetKeyHash || "",
@@ -2105,6 +2375,7 @@ async function installUsbKey(targetDrive) {
   const payload = {
     type: USB_KEY_TYPE,
     version: 2,
+    vaultId: vaultFingerprint(config),
     createdAt,
     secret,
     driveIdentityHash: identity.identityHash,
@@ -2133,7 +2404,7 @@ async function installUsbKey(targetDrive) {
     ...new Set([...trustedHashes.filter((hash) => hash.toLowerCase() !== previousUsbHash.toLowerCase()), usbHash]),
   ];
   if (config.security.usbKeyHashes.length > MAX_USB_KEYS) {
-    return { ok: false, message: `Rapsheet supports up to ${MAX_USB_KEYS} USB keys. Remove one before adding another.` };
+    return { ok: false, message: `AtherCrypt supports up to ${MAX_USB_KEYS} USB keys. Remove one before adding another.` };
   }
   config.security.usbKeyHash = config.security.usbKeyHashes[0] || "";
   saveDeviceConfig(config);
@@ -2170,7 +2441,7 @@ async function installUsbKey(targetDrive) {
 async function completeFirstRunSetup() {
   const config = loadDeviceConfig();
   if (!hasRapsheetKey(config)) {
-    return { ok: false, message: "Set a Rapsheet key first." };
+    return { ok: false, message: "Set an AtherCrypt key first." };
   }
   if (!config.googleDrive.remote) {
     return { ok: false, message: "Connect Google Drive first." };
@@ -2205,14 +2476,18 @@ function startupShortcutPath() {
     "Start Menu",
     "Programs",
     "Startup",
-    "Rapsheet.lnk",
+    "AtherCrypt.lnk",
   );
 }
 
+function legacyStartupShortcutPath() {
+  return path.join(path.dirname(startupShortcutPath()), "Rapsheet.lnk");
+}
+
 async function startupShortcutExists() {
-  const config = loadDeviceConfig();
+  const config = loadDeviceConfig(LEGACY_PROFILE_ID);
   const shortcut = startupShortcutPath();
-  const shortcutExists = fs.existsSync(shortcut);
+  const shortcutExists = fs.existsSync(shortcut) || fs.existsSync(legacyStartupShortcutPath());
 
   if (process.platform === "win32" && !isDev) {
     try {
@@ -2229,20 +2504,25 @@ async function startupShortcutExists() {
 }
 
 async function installStartupShortcut() {
-  const config = loadDeviceConfig();
+  const config = loadDeviceConfig(LEGACY_PROFILE_ID);
   config.startupEnabled = true;
-  saveDeviceConfig(config);
+  saveDeviceConfig(config, LEGACY_PROFILE_ID);
 
   if (process.platform === "win32" && !isDev) {
     try {
       app.setLoginItemSettings({
         openAtLogin: true,
         enabled: true,
-        name: "Rapsheet",
+        name: "AtherCrypt",
         path: app.getPath("exe"),
         args: ["--hidden"],
       });
     } catch {}
+  }
+
+  if (fs.existsSync(startupShortcutPath())) {
+    try { fs.rmSync(legacyStartupShortcutPath(), { force: true }); } catch {}
+    return { ok: true, message: "Startup enabled." };
   }
 
   try {
@@ -2265,28 +2545,32 @@ async function installStartupShortcut() {
       `$s.Arguments = '${escapedArgs}'`,
       `$s.WorkingDirectory = '${escapedWorkingDirectory}'`,
       "$s.WindowStyle = 7",
-      "$s.Description = 'Start Rapsheet'",
+      "$s.Description = 'Start AtherCrypt'",
       `$s.IconLocation = '${escapedIconLocation}'`,
       "$s.Save()",
     ].join("; ");
 
-    await runCommand("powershell.exe", ["-NoProfile", "-Command", ps], { timeoutMs: 10000 });
+    const result = await runCommand("powershell.exe", ["-NoProfile", "-Command", ps], { timeoutMs: 10000 });
+    if (result.status !== 0 || !fs.existsSync(shortcut)) {
+      return { ok: false, message: "Could not create the Startup shortcut." };
+    }
+    try { fs.rmSync(legacyStartupShortcutPath(), { force: true }); } catch {}
   } catch {}
 
   return { ok: true, message: "Startup enabled." };
 }
 
 function removeStartupShortcut() {
-  const config = loadDeviceConfig();
+  const config = loadDeviceConfig(LEGACY_PROFILE_ID);
   config.startupEnabled = false;
-  saveDeviceConfig(config);
+  saveDeviceConfig(config, LEGACY_PROFILE_ID);
 
   try {
     if (process.platform === "win32" && !isDev) {
       app.setLoginItemSettings({
         openAtLogin: false,
         enabled: false,
-        name: "Rapsheet",
+        name: "AtherCrypt",
         path: app.getPath("exe"),
         args: ["--hidden"],
       });
@@ -2296,6 +2580,7 @@ function removeStartupShortcut() {
   try {
     const shortcut = startupShortcutPath();
     if (fs.existsSync(shortcut)) fs.unlinkSync(shortcut);
+    if (fs.existsSync(legacyStartupShortcutPath())) fs.unlinkSync(legacyStartupShortcutPath());
   } catch {}
 
   return { ok: true, message: "Startup disabled." };
@@ -2347,36 +2632,9 @@ function hideMainWindowToTray() {
   mainWindow.hide();
 }
 
-function emergencyPushCiphertext(config) {
-  try {
-    if (!hasEncryptedStorage(config)) return false;
-    const result = childProcess.spawnSync(
-      bundledRclonePath(),
-      [
-        "--config",
-        privateRcloneConfigPath(),
-        "sync",
-        localSecureDir(),
-        encryptedStoragePath(config),
-        "--transfers",
-        "4",
-        "--checkers",
-        "8",
-        "--fast-list",
-      ],
-      { timeout: 5000, windowsHide: true, stdio: "ignore" },
-    );
-    if (result.status === 0) {
-      clearLocalSession();
-      return true;
-    }
-  } catch {}
-  return false;
-}
-
 async function resetAccountForReconnect() {
   stopBackgroundSync();
-  await unmountGoogleDrive();
+  await lockAndSyncSession(loadDeviceConfig());
 
   for (const target of [privateRcloneConfigPath(), localSessionPath()]) {
     try { fs.rmSync(target, { force: true }); } catch {}
@@ -2395,8 +2653,17 @@ function quitApp() {
   quitAfterUnmount = true;
   isQuitting = true;
   lockAndSyncSession(loadDeviceConfig())
-    .catch(() => {})
-    .finally(() => app.quit());
+    .then(() => app.quit())
+    .catch((error) => {
+      if (!mountedDrive && !mountProcess) {
+        app.quit();
+        return;
+      }
+      quitAfterUnmount = false;
+      isQuitting = false;
+      showMainWindow();
+      dialog.showErrorBox("AtherCrypt could not dismount", formatRapsheetError(error, "Close open files and retry Quit."));
+    });
 }
 
 function createTray() {
@@ -2404,10 +2671,10 @@ function createTray() {
 
   const icon = appIcon().resize({ width: 16, height: 16 });
   tray = new Tray(icon);
-  tray.setToolTip("Rapsheet");
+  tray.setToolTip("AtherCrypt");
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Show Rapsheet", click: showMainWindow },
+      { label: "Show AtherCrypt", click: showMainWindow },
       { type: "separator" },
       { label: "Quit", click: quitApp },
     ]),
@@ -2418,14 +2685,27 @@ function createTray() {
 }
 
 async function autoMountFromTrustedUsb() {
-  if (autoMounting || autoLocking || usbWatcherInFlight) return;
+  if (autoMounting || autoLocking || usbWatcherInFlight || unlockOperationInFlight || setupOperationInFlight || inFlightLockPromise) return;
   usbWatcherInFlight = true;
 
   try {
-  const config = loadDeviceConfig();
+  let config = loadDeviceConfig();
+  if (!autoMountSuppressed && !mountedDrive) {
+    const keyProfileId = await insertedTrustedProfile();
+    if (keyProfileId && keyProfileId !== activeProfileId) {
+      try {
+        activateDriveProfile(keyProfileId, { automatic: true });
+        config = loadDeviceConfig();
+      } catch {
+        return;
+      }
+    }
+  }
   if (setupRestartRequested() || !hasCompletedSetup(config)) return;
   if (!hasRapsheetKey(config) || !config.googleDrive.remote) return;
   if (mountedDrive && isMountedDriveReady(mountedDrive)) {
+    if (!currentSessionRequiresUsb) return;
+
     if (activeTrustedUsbKeyPath) {
       try {
         if (!fs.existsSync(activeTrustedUsbKeyPath)) {
@@ -2433,15 +2713,15 @@ async function autoMountFromTrustedUsb() {
           activeTrustedUsbKeyPath = "";
           autoLocking = true;
           autoMountSuppressed = false;
-          notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "Rapsheet key removed. Locking." });
+          notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "AtherCrypt key removed. Locking." });
           try {
             await lockAndSyncSession(config);
-            notifyRenderer("rapsheet:auto-locked", { message: "Rapsheet key removed." });
-          } catch (error) {
-            notifyRenderer("rapsheet:auto-mount-state", {
-              state: "error",
-              message: formatRapsheetError(error, "Rapsheet key was removed, but lock failed."),
-            });
+            notifyRenderer("rapsheet:auto-locked", { message: "AtherCrypt key removed." });
+           } catch (error) {
+             notifyRenderer("rapsheet:auto-locked", {
+               message: formatRapsheetError(error, "AtherCrypt key was removed. Encrypted changes are pending sync."),
+               pendingSync: fs.existsSync(localSessionPath()),
+             });
           } finally {
             autoLocking = false;
           }
@@ -2460,14 +2740,14 @@ async function autoMountFromTrustedUsb() {
     trustedUsbWasPresent = false;
     activeTrustedUsbKeyPath = "";
     autoMountSuppressed = false;
-    notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "Rapsheet key removed. Locking." });
+    notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "AtherCrypt key removed. Locking." });
     try {
       await lockAndSyncSession(config);
-      notifyRenderer("rapsheet:auto-locked", { message: "Rapsheet key removed." });
+      notifyRenderer("rapsheet:auto-locked", { message: "AtherCrypt key removed." });
     } catch (error) {
-      notifyRenderer("rapsheet:auto-mount-state", {
-        state: "error",
-        message: formatRapsheetError(error, "Rapsheet key was removed, but lock failed."),
+      notifyRenderer("rapsheet:auto-locked", {
+        message: formatRapsheetError(error, "AtherCrypt key was removed. Encrypted changes are pending sync."),
+        pendingSync: fs.existsSync(localSessionPath()),
       });
     } finally {
       autoLocking = false;
@@ -2475,6 +2755,7 @@ async function autoMountFromTrustedUsb() {
     return;
   }
 
+    if (autoMountSuppressed && !usbChangedSinceSuppression()) return;
     const trustedUsbKeys = await registeredUsbKeys(config);
     if (!trustedUsbKeys.length) {
       autoMountSuppressed = false;
@@ -2498,7 +2779,7 @@ async function autoMountFromTrustedUsb() {
     trustedUsbWasPresent = true;
     activeTrustedUsbKeyPath = trustedUsbKeys[0].keyPath;
     autoMounting = true;
-    setMountState("mounting", "Mounting Rapsheet drive.");
+    setMountState("mounting", "Mounting AtherCrypt drive.");
     notifyRenderer("rapsheet:auto-mount-state", { state: "mounting" });
 
     try {
@@ -2509,14 +2790,17 @@ async function autoMountFromTrustedUsb() {
     const mountInfo = await mountGoogleDrive(config);
     if (!(await hasTrustedUsbKey(config))) {
       await lockAndSyncSession(config);
-      notifyRenderer("rapsheet:auto-locked", { message: "Rapsheet key was removed during unlock." });
+      notifyRenderer("rapsheet:auto-locked", { message: "AtherCrypt key was removed during unlock." });
       return;
     }
     currentSessionRequiresUsb = true;
+    currentSessionManualLockOnly = true;
     startBackgroundSync();
     notifyRenderer("rapsheet:auto-mounted", {
+      profileId: activeProfileId,
       drive: mountInfo.drive,
       remotePath: mountInfo.remotePath,
+      sessionDurationMs: sessionDurationMs(config),
     });
     if (mainWindow && mainWindow.isVisible()) {
       showMainWindow();
@@ -2601,14 +2885,15 @@ async function pullCiphertextFromDrive(config) {
   );
 
   if (result.status !== 0) {
-    throw new Error(rcloneFailureMessage(result, "Could not pull encrypted Rapsheet data from Google Drive."));
+    throw new Error(rcloneFailureMessage(result, "Could not pull encrypted AtherCrypt data from Google Drive."));
   }
   localCiphertextStateAtMount = getDirectoryState(localSecureDir());
 }
 
-async function pushCiphertextToDrive(config) {
-  const currentState = getDirectoryState(localSecureDir());
+async function pushCiphertextToDrive(config, options = {}) {
+  const currentState = options.force ? null : getDirectoryState(localSecureDir());
   if (
+    !options.force &&
     localCiphertextStateAtMount.count >= 0 &&
     currentState.count === localCiphertextStateAtMount.count &&
     currentState.maxMtime === localCiphertextStateAtMount.maxMtime &&
@@ -2622,15 +2907,17 @@ async function pushCiphertextToDrive(config) {
       "sync",
       localSecureDir(),
       encryptedStoragePath(config),
+      "--backup-dir",
+      remoteHistoryDir(config),
       ...ciphertextSyncCommonArgs(),
     ],
     { timeoutMs: CIPHERTEXT_SYNC_TIMEOUT_MS },
   );
 
   if (result.status !== 0) {
-    throw new Error(rcloneFailureMessage(result, "Could not sync encrypted Rapsheet data back to Google Drive."));
+    throw new Error(rcloneFailureMessage(result, "Could not sync encrypted AtherCrypt data back to Google Drive."));
   }
-  localCiphertextStateAtMount = currentState;
+  localCiphertextStateAtMount = currentState || getDirectoryState(localSecureDir());
 }
 
 function stopBackgroundSync() {
@@ -2639,16 +2926,18 @@ function stopBackgroundSync() {
 }
 
 async function backgroundSyncOnce() {
-  if (backgroundSyncRunning) return;
+  if (backgroundSyncPromise) return backgroundSyncPromise;
   if (!mountedDrive || !isMountedDriveReady(mountedDrive)) return;
   backgroundSyncRunning = true;
-  try {
-    await pushCiphertextToDrive(loadDeviceConfig());
-  } catch {
-    // Transient conflicts with in-flight mount writes are tolerated; the lock-time push is authoritative.
-  } finally {
-    backgroundSyncRunning = false;
-  }
+  backgroundSyncPromise = pushCiphertextToDrive(loadDeviceConfig())
+    .catch(() => {
+      // The lock-time push retries; the local recovery marker remains until it succeeds.
+    })
+    .finally(() => {
+      backgroundSyncRunning = false;
+      backgroundSyncPromise = null;
+    });
+  return backgroundSyncPromise;
 }
 
 function startBackgroundSync() {
@@ -2662,25 +2951,45 @@ function startBackgroundSync() {
 async function lockAndSyncSession(config = loadDeviceConfig()) {
   if (inFlightLockPromise) return inFlightLockPromise;
 
+  lockUnmountPromise = new Promise((resolve) => { finishLockUnmount = resolve; });
   inFlightLockPromise = (async () => {
     stopBackgroundSync();
+    const runningBackgroundSync = backgroundSyncPromise;
     const hadSession = Boolean(mountProcess || mountedDrive) || fs.existsSync(localSessionPath());
-    setMountState("locking", "Syncing encrypted data to Google Drive.");
+    setMountState("locking", "Unmounting AtherCrypt drive.");
     try {
       await unmountGoogleDrive();
+      markLocalSessionVfsFlushed();
+    } catch (error) {
+      setMountState("error", formatRapsheetError(error, "Could not unmount Drive."));
+      finishLockUnmount?.({ ok: false, message: formatRapsheetError(error, "Could not unmount Drive.") });
+      throw error;
+    }
+    finishLockUnmount?.({ ok: true });
+    notifyRenderer("rapsheet:drive-unmounted", { profileId: activeProfileId, syncing: hadSession });
+    setMountState("syncing", "Syncing encrypted data to Google Drive.");
+    if (runningBackgroundSync) await runningBackgroundSync;
 
-      if (!hadSession || !hasEncryptedStorage(config)) {
-        return;
-      }
-
-      try {
-        await pushCiphertextToDrive(config);
-      } catch (error) {
-        console.error("Failed to push ciphertext during lock:", error);
-      }
-    } finally {
+    if (!hadSession || !hasEncryptedStorage(config)) {
       clearLocalSession();
       setMountState("idle");
+      notifyRenderer("rapsheet:sync-state", { state: "idle", profileId: activeProfileId });
+      return;
+    }
+
+    try {
+      await pushCiphertextToDrive(config, { force: true });
+      clearLocalSession();
+      setMountState("idle");
+      notifyRenderer("rapsheet:sync-state", { state: "idle", profileId: activeProfileId });
+    } catch (error) {
+      setMountState("sync-pending", "AtherCrypt is locked. Encrypted changes are pending sync to Google Drive.");
+      notifyRenderer("rapsheet:sync-state", {
+        state: "sync-pending",
+        profileId: activeProfileId,
+        message: formatRapsheetError(error, "Encrypted changes are pending sync."),
+      });
+      throw error;
     }
   })();
 
@@ -2688,30 +2997,132 @@ async function lockAndSyncSession(config = loadDeviceConfig()) {
     await inFlightLockPromise;
   } finally {
     inFlightLockPromise = null;
+    lockUnmountPromise = null;
+    finishLockUnmount = null;
   }
 }
 
 function writeLocalSession(config, drive) {
-  fs.writeFileSync(
-    localSessionPath(),
-    JSON.stringify(
-      {
-        startedAt: new Date().toISOString(),
-        drive,
-        secure: localSecureDir(),
-        remotePath: encryptedStoragePath(config),
-      },
-      null,
-      2,
-    ),
-    "utf8",
-  );
+  writeLocalSessionRecord({
+    startedAt: new Date().toISOString(),
+    drive,
+    secure: localSecureDir(),
+    remotePath: encryptedStoragePath(config),
+    profileId: activeProfileId,
+    vfsFlushed: false,
+  });
+}
+
+function writeLocalSessionRecord(session) {
+  const target = localSessionPath();
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(session, null, 2), { mode: 0o600 });
+    fs.renameSync(temporary, target);
+  } finally {
+    try { fs.rmSync(temporary, { force: true }); } catch {}
+  }
 }
 
 function clearLocalSession() {
   try {
     fs.rmSync(localSessionPath(), { force: true });
   } catch {}
+}
+
+function readLocalSession() {
+  try {
+    return JSON.parse(fs.readFileSync(localSessionPath(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function markLocalSessionVfsFlushed() {
+  const session = readLocalSession();
+  if (!session) return;
+  session.vfsFlushed = true;
+  writeLocalSessionRecord(session);
+}
+
+function recordLocalMountProcess(pid) {
+  const session = readLocalSession();
+  if (!session || !Number.isInteger(pid) || pid <= 0) return;
+  session.mountPid = pid;
+  session.rclonePath = path.resolve(bundledRclonePath());
+  try {
+    writeLocalSessionRecord(session);
+  } catch {}
+}
+
+async function stopRecordedMountProcess() {
+  if (process.platform !== "win32") return false;
+  const session = readLocalSession();
+  const pid = Number(session?.mountPid);
+  const expectedPath = String(session?.rclonePath || "");
+  if (!Number.isInteger(pid) || pid <= 0 || !expectedPath) return false;
+
+  const result = await runCommand(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `$process = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction SilentlyContinue; if ($process) { $process | Select-Object ExecutablePath,CommandLine | ConvertTo-Json -Compress }`,
+    ],
+    { timeoutMs: 4000 },
+  );
+  let recordedProcess = null;
+  try {
+    recordedProcess = JSON.parse(result.stdout.trim());
+  } catch {}
+  const sameExecutable = recordedProcess?.ExecutablePath &&
+    path.resolve(recordedProcess.ExecutablePath).toLowerCase() === path.resolve(expectedPath).toLowerCase();
+  const commandLine = String(recordedProcess?.CommandLine || "").toLowerCase();
+  if (
+    !sameExecutable ||
+    !commandLine.includes(privateRcloneConfigPath().toLowerCase()) ||
+    !commandLine.includes(String(session.drive || "R:").toLowerCase()) ||
+    !/\bmount\b/.test(commandLine)
+  ) return false;
+
+  await runCommand("taskkill.exe", ["/F", "/PID", String(pid), "/T"], { timeoutMs: 5000 });
+  if (!(await waitForMountedDriveRelease(session.drive, 3000))) {
+    throw new Error("The previous AtherCrypt mount is still active. Restart Windows, then unlock again.");
+  }
+  return true;
+}
+
+async function recoverPendingLocalSession(config) {
+  if (!fs.existsSync(localSessionPath())) return false;
+
+  setMountState("syncing", "Recovering encrypted changes from the previous session.");
+  try {
+    const session = readLocalSession();
+    if (!session) throw new Error("The pending sync record is damaged. Local encrypted data has been preserved.");
+    if (
+      path.resolve(String(session.secure || "")) !== path.resolve(localSecureDir()) ||
+      session.remotePath !== encryptedStoragePath(config) ||
+      (session.profileId && session.profileId !== activeProfileId)
+    ) {
+      throw new Error("The pending sync belongs to a different Drive. No local data has been changed.");
+    }
+    await stopRecordedMountProcess();
+    if (!session.vfsFlushed) {
+      ensureCryptRemotePointsLocal(config);
+      await startFixedDriveMount(config, config.mount.windowsDrive || "R:");
+      await waitForVfsWrites(60000);
+      await unmountGoogleDrive();
+      markLocalSessionVfsFlushed();
+    }
+    await pushCiphertextToDrive(config, { force: true });
+    clearLocalSession();
+    setMountState("idle");
+    return true;
+  } catch (error) {
+    setMountState("sync-pending", "Encrypted local changes could not be synced to Google Drive.");
+    throw error;
+  }
 }
 
 function hasLocalSetupReady() {
@@ -2733,6 +3144,89 @@ function ensureCryptRemotePointsLocal(config) {
   writeRcloneConfigSection(remoteName, { ...section, remote: target });
 }
 
+async function startFixedDriveMount(config, drive) {
+  if (isMountedDriveReady(drive)) throw new Error(`Drive ${drive} is already in use.`);
+  const remotePath = `${cryptRemoteName(config)}:`;
+  const mountLogPath = rcloneMountLogPath();
+  const mountControl = {
+    port: await reserveLoopbackPort(),
+    user: crypto.randomBytes(12).toString("hex"),
+    password: crypto.randomBytes(32).toString("hex"),
+  };
+  const baseArgs = [
+    "--config", privateRcloneConfigPath(),
+    "--cache-dir", rcloneVfsCacheDir(),
+    "--log-file", mountLogPath,
+    "--log-level", "NOTICE",
+    "--rc", "--rc-addr", `127.0.0.1:${mountControl.port}`,
+    "--rc-user", mountControl.user,
+    "--rc-pass", mountControl.password,
+    "--transfers", "4",
+    "--checkers", "8",
+    "mount", remotePath, drive,
+    "--volname", DRIVE_LABEL,
+    "--vfs-cache-mode", "full",
+    "--vfs-write-back", "0s",
+    "--vfs-cache-max-size", "2G",
+    "--vfs-cache-max-age", "24h",
+    "--vfs-cache-poll-interval", "5m",
+    "--vfs-fast-fingerprint",
+    "--vfs-links",
+    "--vfs-read-ahead", "128M",
+    "--vfs-read-chunk-size", "64M",
+    "--vfs-read-chunk-size-limit", "512M",
+    "--buffer-size", "24M",
+    "--dir-cache-time", "24h",
+    "--poll-interval", "1m",
+    "--attr-timeout", "1h",
+  ];
+
+  try {
+    fs.writeFileSync(mountLogPath, `[${new Date().toISOString()}] starting fixed-drive VFS mount\n`, "utf8");
+  } catch {}
+
+  let mountExit = null;
+  const proc = childProcess.spawn(bundledRclonePath(), baseArgs, {
+    cwd: appRoot(),
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  mountProcess = proc;
+  mountedDrive = drive;
+  mountRcConnection = mountControl;
+  recordLocalMountProcess(proc.pid);
+
+  const appendOutput = (chunk) => {
+    try { fs.appendFileSync(mountLogPath, chunk.toString(), "utf8"); } catch {}
+  };
+  proc.stdout?.on("data", appendOutput);
+  proc.stderr?.on("data", appendOutput);
+  proc.once("exit", (code, signal) => {
+    mountExit = { code, signal };
+    if (mountProcess === proc) {
+      mountProcess = null;
+      mountedDrive = null;
+      if (mountRcConnection === mountControl) mountRcConnection = null;
+      if (mountState.state !== "locking" && mountState.state !== "syncing") {
+        setMountState(code === 0 ? "idle" : "error", code === 0 ? "" : "AtherCrypt mount stopped unexpectedly.");
+      }
+    }
+  });
+  proc.once("error", (error) => { mountExit = { code: 1, signal: "", error }; });
+
+  const deadline = Date.now() + MOUNT_READY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (isMountedDriveReady(drive)) break;
+    if (mountExit) break;
+    await wait(150);
+  }
+  if (isMountedDriveReady(drive) && (await waitForMountControl())) return { drive, remotePath };
+
+  const detail = recentMountFailureLog();
+  await unmountGoogleDrive({ force: true });
+  throw new Error(detail ? `AtherCrypt drive mount failed: ${detail}` : "AtherCrypt drive mount did not appear. Ensure WinFsp is installed, then try again.");
+}
+
 async function mountGoogleDrive(config) {
   if (inFlightMountPromise) return inFlightMountPromise;
 
@@ -2748,128 +3242,27 @@ async function mountGoogleDrive(config) {
 
     const drive = config.mount.windowsDrive || "R:";
     const remotePath = `${cryptRemoteName(config)}:`;
-    const mountLogPath = rcloneMountLogPath();
-    const cacheDir = rcloneVfsCacheDir();
 
     if (mountProcess && mountedDrive === drive && isMountedDriveReady(drive)) {
       setMountState("mounted");
       return { drive, remotePath };
     }
 
-    setMountState("mounting", "Preparing Rapsheet drive.");
-    await lockAndSyncSession(config);
+    setMountState("mounting", "Preparing AtherCrypt drive.");
+    await unmountGoogleDrive();
+    await recoverPendingLocalSession(config);
+    if (!usesCanonicalDriveLayout(config)) {
+      setMountState("mounting", "Consolidating the Google Drive layout.");
+      await ensureCanonicalDriveLayout(config);
+    }
     setMountState("mounting", "Syncing encrypted vault from Google Drive.");
     await pullCiphertextFromDrive(config);
     writeLocalSession(config, drive);
     ensureCryptRemotePointsLocal(config);
     setMountState("mounting", "Starting fixed-drive VFS mount.");
-
-    const baseArgs = [
-      "--config",
-      privateRcloneConfigPath(),
-      "--cache-dir",
-      cacheDir,
-      "--log-file",
-      mountLogPath,
-      "--log-level",
-      "NOTICE",
-      "--transfers",
-      "4",
-      "--checkers",
-      "8",
-      "mount",
-      remotePath,
-      drive,
-      "--volname",
-      DRIVE_LABEL,
-      "--vfs-cache-mode",
-      "full",
-      "--vfs-write-back",
-      "3s",
-      "--vfs-cache-max-size",
-      "2G",
-      "--vfs-cache-max-age",
-      "24h",
-      "--vfs-cache-poll-interval",
-      "5m",
-      "--vfs-fast-fingerprint",
-      "--vfs-links",
-      "--vfs-read-ahead",
-      "128M",
-      "--vfs-read-chunk-size",
-      "64M",
-      "--vfs-read-chunk-size-limit",
-      "512M",
-      "--buffer-size",
-      "24M",
-      "--dir-cache-time",
-      "24h",
-      "--poll-interval",
-      "1m",
-      "--attr-timeout",
-      "1h",
-    ];
-
-    const startMount = () => {
-      try {
-        fs.writeFileSync(mountLogPath, `[${new Date().toISOString()}] starting fixed-drive VFS mount\n`, "utf8");
-      } catch {}
-
-      let mountExit = null;
-      const proc = childProcess.spawn(bundledRclonePath(), baseArgs, {
-        cwd: appRoot(),
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      mountProcess = proc;
-      mountedDrive = drive;
-
-      const appendOutput = (chunk) => {
-        try {
-          fs.appendFileSync(mountLogPath, chunk.toString(), "utf8");
-        } catch {}
-      };
-      proc.stdout?.on("data", appendOutput);
-      proc.stderr?.on("data", appendOutput);
-
-      proc.once("exit", (code, signal) => {
-        mountExit = { code, signal };
-        if (mountProcess === proc) {
-          mountProcess = null;
-          mountedDrive = null;
-          setMountState(code === 0 ? "idle" : "error", code === 0 ? "" : "Rapsheet mount stopped unexpectedly.");
-        }
-      });
-      proc.once("error", (error) => {
-        mountExit = { code: 1, signal: "", error };
-      });
-
-      return { getExit: () => mountExit };
-    };
-
-    const waitForMount = async (attempt) => {
-      const deadline = Date.now() + MOUNT_READY_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        if (isMountedDriveReady(drive)) return true;
-        if (attempt.getExit()) return false;
-        await wait(150);
-      }
-      return isMountedDriveReady(drive);
-    };
-
-    const mountAttempt = startMount();
-    if (await waitForMount(mountAttempt)) {
-      setMountState("mounted");
-      return { drive, remotePath };
-    }
-
-    const detail = recentMountFailureLog();
-    await unmountGoogleDrive();
-    const message = detail
-      ? `Rapsheet drive mount failed: ${detail}`
-      : "Rapsheet drive mount did not appear. Ensure WinFsp is installed, then try again.";
-    setMountState("error", message);
-    throw new Error(message);
+    const mounted = await startFixedDriveMount(config, drive);
+    setMountState("mounted");
+    return mounted;
   })();
 
   try {
@@ -2879,70 +3272,64 @@ async function mountGoogleDrive(config) {
   }
 }
 
-async function unmountGoogleDrive() {
-  clearSessionCountdown();
+async function unmountGoogleDrive(options = {}) {
   const drive = mountedDrive;
   const proc = mountProcess;
-  mountedDrive = null;
-  mountProcess = null;
-  currentSessionRequiresUsb = false;
 
   if (!proc) {
-    await waitForMountedDriveRelease(drive, 1000);
+    if (!(await waitForMountedDriveRelease(drive, 1000))) {
+      throw new Error("Drive R: is still occupied. Close its open files and retry.");
+    }
+    clearSessionCountdown();
     return;
   }
 
-  await new Promise((resolve) => {
-    let settled = false;
-
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      resolve();
-    };
-
-    proc.once("exit", finish);
-
-    try {
-      if (process.platform === "win32") {
-        childProcess.spawn("taskkill", ["/F", "/PID", String(proc.pid), "/T"], {
-          windowsHide: true,
-          stdio: "ignore",
-        });
-      }
-      proc.kill();
-    } catch {
-      try {
-        proc.kill();
-      } catch {}
+  if (!options.force && isMountedDriveReady(drive)) {
+    setMountState("locking", "Finishing local VFS writes.");
+    await waitForVfsWrites();
+    try { await mountRcRequest("core/quit", {}, 3000); } catch {}
+    if (!(await waitForMountedDriveRelease(drive, 3000))) {
+      throw new Error("AtherCrypt drive is still in use. Close open files and retry locking.");
     }
-
-    setTimeout(() => {
-      if (settled) return;
-      try {
-        proc.kill();
-      } catch {}
-      finish();
-    }, 400);
-  });
-  await waitForMountedDriveRelease(drive, 2000);
+  } else {
+    try { proc.kill(); } catch {}
+    if (!(await waitForMountedDriveRelease(drive, 2000))) {
+      throw new Error("AtherCrypt drive did not release after a failed mount.");
+    }
+  }
+  clearSessionCountdown();
+  mountedDrive = null;
+  mountProcess = null;
+  mountRcConnection = null;
+  currentSessionRequiresUsb = false;
+  currentSessionManualLockOnly = false;
 }
 
 function mountedSessionStatus() {
   const config = loadDeviceConfig();
   const drive = mountedDrive;
-  const mounted = Boolean(drive && mountProcess && isMountedDriveReady(drive));
+  const mountProcessActive = Boolean(drive && mountProcess);
+  const mounted = Boolean(mountProcessActive && (isMountedDriveReady(drive) || mountState.state === "mounted"));
   const mounting = !mounted && (mountState.state === "mounting" || autoMounting || Boolean(inFlightMountPromise));
+  const checkingUsb = Boolean(
+    !startupTrustedUsbCheckComplete &&
+    !setupRestartRequested() &&
+    hasCompletedSetup(config) &&
+    normalizedUsbKeyHashes(config.security).length > 0
+  );
   return {
+    profileId: activeProfileId,
     mounted,
     mounting,
-    checkingUsb: false,
+    syncing: Boolean(inFlightLockPromise),
+    checkingUsb,
     state: mountState.state,
     message: mountState.message,
     drive: mounted ? drive : null,
-    remotePath: mounted ? `${cryptRemoteName(loadDeviceConfig())}:` : null,
-    manualLockOnly: mounted && currentSessionRequiresUsb,
-    sessionEndsAt: mounted && !currentSessionRequiresUsb ? sessionDeadline : 0,
+    remotePath: mounted ? `${cryptRemoteName(config)}:` : null,
+    manualLockOnly: mounted && currentSessionManualLockOnly,
+    sessionEndsAt: mounted && !currentSessionManualLockOnly ? sessionDeadline : 0,
+    sessionDurationMs: sessionDurationMs(config),
   };
 }
 
@@ -2983,7 +3370,7 @@ function createWindow() {
     useContentSize: true,
     resizable: false,
     backgroundColor: "#090907",
-    title: "Rapsheet",
+    title: "AtherCrypt",
     icon: appIcon(),
     frame: false,
     show: !startHidden,
@@ -2993,7 +3380,9 @@ function createWindow() {
       additionalArguments: [`--rapsheet-initial-setup=${initialSetupState}`],
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       webSecurity: true,
+      webviewTag: false,
       allowRunningInsecureContent: false,
       devTools: isDev,
     },
@@ -3034,16 +3423,53 @@ function createWindow() {
 
 if (gotSingleInstanceLock) {
 app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   if (process.platform === "win32") {
     app.setAppUserModelId("com.rapsheet.app");
   }
-  ensureDeviceLayout();
+  try {
+    profileCatalog = loadCatalog(stateDir());
+    activeProfileId = profileCatalog.activeId;
+  } catch (error) {
+    dialog.showErrorBox("AtherCrypt Drive catalog error", error instanceof Error ? error.message : String(error));
+    app.quit();
+    return;
+  }
+  try {
+    ensureDeviceLayout();
+  } catch (error) {
+    dialog.showErrorBox("AtherCrypt Drive configuration error", error instanceof Error ? error.message : String(error));
+    app.quit();
+    return;
+  }
+  if (loadDeviceConfig(LEGACY_PROFILE_ID).startupEnabled) {
+    installStartupShortcut().catch(() => {});
+  }
   createTray();
 
+  registerTrustedHandler("profiles:list", () => ({ ok: true, ...driveProfilesStatus() }));
+  registerTrustedHandler("profiles:create", (_event, name) => {
+    try { return { ok: true, ...createDriveProfile(name) }; }
+    catch (error) { return { ok: false, message: error.message }; }
+  });
+  registerTrustedHandler("profiles:select", (_event, id) => {
+    try { return { ok: true, ...activateDriveProfile(id) }; }
+    catch (error) { return { ok: false, message: error.message }; }
+  });
+  registerTrustedHandler("profiles:rename", (_event, id, name) => {
+    try { return { ok: true, ...renameDriveProfile(id, name) }; }
+    catch (error) { return { ok: false, message: error.message }; }
+  });
+  registerTrustedHandler("profiles:finish-onboarding", () => {
+    try { return { ok: true, ...completeDriveOnboarding() }; }
+    catch (error) { return { ok: false, message: error.message }; }
+  });
+
   registerTrustedHandler("setup:get-status", (_event, options) => setupStatus(options));
-  registerTrustedHandler("setup:set-rapsheet-key", (_event, key) => setRapsheetKey(key));
-  registerTrustedHandler("setup:encrypt-storage", (_event, key) => encryptStorageWithRapsheetKey(key));
-  registerTrustedHandler("setup:connect-google-drive", () => connectGoogleDrive());
+  registerTrustedHandler("setup:set-rapsheet-key", (_event, key) => runProfileAction(() => setRapsheetKey(key)));
+  registerTrustedHandler("setup:encrypt-storage", (_event, key) => runProfileAction(() => encryptStorageWithRapsheetKey(key)));
+  registerTrustedHandler("setup:connect-google-drive", () => runProfileAction(() => connectGoogleDrive()));
   registerTrustedHandler("setup:cancel-connect", () => {
     googleDriveAuthCancelled = true;
     if (googleDriveAuthProc) {
@@ -3052,22 +3478,22 @@ app.whenReady().then(() => {
     }
     return { ok: true };
   });
-  registerTrustedHandler("setup:prepare-google-drive", () => prepareGoogleDriveSetup());
-  registerTrustedHandler("setup:ensure-drive-folder", () => ensureDriveFolder());
-  registerTrustedHandler("setup:test-mount", () => testMount());
-  registerTrustedHandler("setup:install-usb-key", (_event, driveRoot) => installUsbKey(driveRoot));
+  registerTrustedHandler("setup:prepare-google-drive", () => runProfileAction(() => prepareGoogleDriveSetup()));
+  registerTrustedHandler("setup:ensure-drive-folder", () => runProfileAction(() => ensureDriveFolder()));
+  registerTrustedHandler("setup:test-mount", () => runProfileAction(() => testMount()));
+  registerTrustedHandler("setup:install-usb-key", (_event, driveRoot) => runProfileAction(() => installUsbKey(driveRoot)));
   registerTrustedHandler("setup:install-startup-shortcut", () => installStartupShortcut());
-  registerTrustedHandler("setup:set-startup-enabled", (_event, enabled) => setStartupEnabled(Boolean(enabled)));
-  registerTrustedHandler("setup:complete", () => completeFirstRunSetup());
+  registerTrustedHandler("setup:set-startup-enabled", (_event, enabled) => runProfileAction(() => setStartupEnabled(Boolean(enabled))));
+  registerTrustedHandler("setup:complete", () => runProfileAction(() => completeFirstRunSetup()));
   registerTrustedHandler("setup:install-winfsp", () => installWinFsp());
-  registerTrustedHandler("setup:reset-account", async () => {
+  registerTrustedHandler("setup:reset-account", () => runProfileAction(async () => {
     try {
       await resetAccountForReconnect();
-      return { ok: true, message: "Rapsheet data reset. Connect Google Drive to set up another account." };
+      return { ok: true, message: "This Drive's local setup was reset. Connect Google Drive again." };
     } catch (error) {
-      return { ok: false, message: formatRapsheetError(error, "Could not reset Rapsheet data.") };
+      return { ok: false, message: formatRapsheetError(error, "Could not reset AtherCrypt data.") };
     }
-  });
+  }));
   registerTrustedHandler("rapsheet:get-session-duration", () => loadDeviceConfig().session?.durationMin || 60);
   registerTrustedHandler("rapsheet:set-session-duration", (_event, minutes) => {
     const clamped = Math.min(180, Math.max(5, Math.round(Number(minutes)) || 60));
@@ -3079,12 +3505,24 @@ app.whenReady().then(() => {
 
   registerTrustedHandler("rapsheet:get-device-status", () => getDeviceStatus());
   registerTrustedHandler("rapsheet:get-mount-status", () => mountedSessionStatus());
-  registerTrustedHandler("rapsheet:get-usb-key-status", () => usbKeyManagerStatus());
-  registerTrustedHandler("rapsheet:remove-usb-key", (_event, hash) => removeUsbKeyFromAllowList(hash));
-  registerTrustedHandler("rapsheet:unlock", async (_event, key) => {
+  registerTrustedHandler("rapsheet:get-usb-key-status", (_event, options) => usbKeyManagerStatus(options));
+  registerTrustedHandler("rapsheet:remove-usb-key", (_event, hash) => runProfileAction(() => removeUsbKeyFromAllowList(hash)));
+  registerTrustedHandler("rapsheet:unlock", async (_event, key, options = {}) => {
+    if (unlockOperationInFlight || inFlightLockPromise || setupOperationInFlight) {
+      return { ok: false, message: "A Drive operation is still in progress. Wait for it to finish." };
+    }
+    unlockOperationInFlight = true;
+    try {
+    const keyProvided = typeof key === "string" && key.length > 0;
+    if (!keyProvided) {
+      const keyProfileId = await insertedTrustedProfile();
+      if (keyProfileId && keyProfileId !== activeProfileId) {
+        activateDriveProfile(keyProfileId, { automatic: true, duringUnlock: true });
+      }
+    }
     const status = await getDeviceStatus();
     const config = loadDeviceConfig();
-    const keyProvided = typeof key === "string" && key.length > 0;
+    const manualLockRequested = Boolean(options && options.manualLockOnly);
     const detectedUsbKeys = await registeredUsbKeys(config, { force: true });
     const localCryptReady = hasLocalCryptRemoteConfig(config);
     const portableUnlockAvailable = detectedUsbKeys.some((usbKey) => usbKey.portableUnlockReady);
@@ -3093,7 +3531,7 @@ app.whenReady().then(() => {
     if (!status.allowed) {
       return {
         ok: false,
-        message: "Run Rapsheet from USB or complete installed setup.",
+        message: "Complete AtherCrypt setup before unlocking.",
       };
     }
 
@@ -3108,59 +3546,81 @@ app.whenReady().then(() => {
         if (!keyProvided && detectedUsbKeys.length > 0 && !localCryptReady) {
           return {
             ok: false,
-            message: "This USB key needs to be rekeyed before it can unlock a new device. Enter your Rapsheet key instead.",
+            message: "This USB key needs to be rekeyed before it can unlock a new device. Enter your AtherCrypt key instead.",
           };
         }
         const keyCheck = verifyRapsheetKey(config, key);
         if (!keyCheck.ok) return keyCheck;
         await ensureCryptRemote(config, key);
       }
-      setMountState("mounting", "Mounting Rapsheet drive.");
+      setMountState("mounting", "Mounting AtherCrypt drive.");
       mountInfo = await mountGoogleDrive(config);
-      if (usbPresent) {
+      if (unlockingWithUsb) {
         activeTrustedUsbKeyPath = detectedUsbKeys[0].keyPath;
         trustedUsbWasPresent = true;
         currentSessionRequiresUsb = true;
       } else {
         activeTrustedUsbKeyPath = "";
-        trustedUsbWasPresent = false;
+        trustedUsbWasPresent = usbPresent;
         currentSessionRequiresUsb = false;
       }
+      currentSessionManualLockOnly = unlockingWithUsb || manualLockRequested;
       if (unlockingWithUsb && !(await hasTrustedUsbKey(config))) {
         await lockAndSyncSession(config);
-        return { ok: false, message: "Rapsheet key was removed during unlock." };
+        return { ok: false, message: "AtherCrypt key was removed during unlock." };
       }
       autoMountSuppressed = false;
-      const sessionEndsAt = startSessionCountdown(currentSessionRequiresUsb);
+      const sessionEndsAt = startSessionCountdown(currentSessionManualLockOnly);
       startBackgroundSync();
       openMountedDrive(mountInfo.drive);
     } catch (error) {
       const message = formatRapsheetError(error, "Google Drive mount failed.");
-      setMountState("error", message);
+      if (mountState.state !== "sync-pending") setMountState("error", message);
       return {
         ok: false,
         message,
+        locked: !mountedDrive,
+        pendingSync: fs.existsSync(localSessionPath()),
       };
     }
 
     return {
       ok: true,
       message: "SESSION VERIFIED",
+      profileId: activeProfileId,
       drive: mountInfo.drive,
       remotePath: mountInfo.remotePath,
-      manualLockOnly: currentSessionRequiresUsb,
+      manualLockOnly: currentSessionManualLockOnly,
       sessionEndsAt,
+      sessionDurationMs: sessionDurationMs(config),
     };
+    } catch (error) {
+      return { ok: false, message: formatRapsheetError(error, "Could not unlock this Drive."), locked: !mountedDrive };
+    } finally {
+      unlockOperationInFlight = false;
+    }
   });
   registerTrustedHandler("rapsheet:lock-session", async () => {
-    autoMountSuppressed = true;
+    suppressAutoMountUntilUsbChange();
     try {
-      await lockAndSyncSession(loadDeviceConfig());
-      return { ok: true };
+      const sync = lockAndSyncSession(loadDeviceConfig());
+      const released = await lockUnmountPromise;
+      void sync.catch(() => {});
+      if (!released.ok) {
+        return {
+          ok: false,
+          message: released.message,
+          locked: !mountedDrive,
+          pendingSync: fs.existsSync(localSessionPath()),
+        };
+      }
+      return { ok: true, syncing: Boolean(inFlightLockPromise) };
     } catch (error) {
       return {
         ok: false,
-        message: formatRapsheetError(error, "Could not sync and lock Rapsheet."),
+        message: formatRapsheetError(error, "Could not sync and lock AtherCrypt."),
+        locked: !mountedDrive,
+        pendingSync: fs.existsSync(localSessionPath()),
       };
     }
   });
@@ -3168,7 +3628,7 @@ app.whenReady().then(() => {
     const requested = typeof requestedDrive === "string" && /^[A-Z]:$/i.test(requestedDrive) ? requestedDrive.toUpperCase() : null;
     const drive = mountedDrive;
     if (!drive || (requested && requested !== drive) || !isMountedDriveReady(drive)) {
-      return { ok: false, message: "Rapsheet is not mounted." };
+      return { ok: false, message: "AtherCrypt is not mounted." };
     }
     await openMountedDrive(drive);
     return { ok: true };
@@ -3202,21 +3662,20 @@ app.whenReady().then(() => {
 
   powerMonitor.on("lock-screen", () => {
     if (!mountedDrive || sessionExpiryInProgress) return;
-    autoMountSuppressed = true;
-    notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "System locked. Locking Rapsheet." });
+    suppressAutoMountUntilUsbChange();
+    notifyRenderer("rapsheet:auto-mount-state", { state: "locking", message: "System locked. Locking AtherCrypt." });
     lockAndSyncSession(loadDeviceConfig())
       .then(() => notifyRenderer("rapsheet:auto-locked", { message: "Locked because the system locked." }))
       .catch((error) =>
-        notifyRenderer("rapsheet:auto-mount-state", {
-          state: "error",
-          message: error instanceof Error ? error.message : "Rapsheet lock on system lock failed.",
+        notifyRenderer("rapsheet:auto-locked", {
+          message: error instanceof Error ? error.message : "AtherCrypt lock on system lock failed.",
+          pendingSync: fs.existsSync(localSessionPath()),
         }),
       );
   });
 
   powerMonitor.on("shutdown", () => {
     stopBackgroundSync();
-    emergencyPushCiphertext(loadDeviceConfig());
   });
 });
 }
@@ -3231,9 +3690,15 @@ app.on("before-quit", () => {
 });
 
 app.on("window-all-closed", () => {
+  if (isQuitting) return;
   lockAndSyncSession(loadDeviceConfig())
-    .catch(() => {})
-    .finally(() => {
-      if (process.platform !== "darwin") app.quit();
+    .then(() => { if (process.platform !== "darwin") app.quit(); })
+    .catch((error) => {
+      if (!mountedDrive && !mountProcess) {
+        if (process.platform !== "darwin") app.quit();
+        return;
+      }
+      createWindow();
+      dialog.showErrorBox("AtherCrypt could not dismount", formatRapsheetError(error, "Close open files and retry Quit."));
     });
 });

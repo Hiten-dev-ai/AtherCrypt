@@ -3,12 +3,15 @@ import { createRoot } from "react-dom/client";
 import {
   Cloud,
   ArrowLeft,
+  Check,
   FolderOpen,
+  HardDrive,
   KeyRound,
   List,
   LockKeyhole,
   LockKeyholeOpen,
   Plus,
+  Pencil,
   RefreshCw,
   Rocket,
   Settings,
@@ -23,6 +26,14 @@ const rapsheetApi =
   window.rapsheet ??
   {
     initialSetupComplete: true,
+    profiles: {
+      list: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
+      create: async (name) => ({ ok: false, message: `Cannot connect ${name} in browser preview.` }),
+      select: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
+      rename: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
+      finishOnboarding: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
+      onChanged: () => () => undefined,
+    },
     getDeviceStatus: async () => ({
       allowed: true,
       testMode: true,
@@ -41,15 +52,15 @@ const rapsheetApi =
       manualLockOnly: false,
       sessionEndsAt: 0,
     }),
-    unlock: async (key) =>
+    unlock: async (key, options = {}) =>
       key.trim().length >= 8
         ? {
             ok: true,
             message: "SESSION VERIFIED",
             drive: "R:",
             remotePath: "gdrive:rapsheet",
-            manualLockOnly: false,
-            sessionEndsAt: Date.now() + SESSION_SECONDS * 1000,
+            manualLockOnly: Boolean(options.manualLockOnly),
+            sessionEndsAt: options.manualLockOnly ? 0 : Date.now() + SESSION_SECONDS * 1000,
           }
         : { ok: false, message: "Key must be at least 8 characters." },
     lockSession: async () => ({ ok: true }),
@@ -71,6 +82,8 @@ const rapsheetApi =
     onAutoMountState: () => () => undefined,
     onAutoLocked: () => () => undefined,
     onSessionExpired: () => () => undefined,
+    onDriveUnmounted: () => () => undefined,
+    onSyncState: () => () => undefined,
     setup: {
       getStatus: async () => ({
         setupComplete: true,
@@ -89,13 +102,13 @@ const rapsheetApi =
         encryptedStorageReady: true,
       }),
       setRapsheetKey: async (key) =>
-        key.length >= 8
-          ? { ok: true, message: "Rapsheet key set." }
-          : { ok: false, message: "Rapsheet key must be at least 8 characters." },
+        key.length >= 12
+          ? { ok: true, message: "AtherCrypt key set." }
+          : { ok: false, message: "AtherCrypt key must be at least 12 characters." },
       encryptStorage: async (key) =>
         key.length >= 8
           ? { ok: true, message: "Encrypted storage ready. Existing data was copied; original data was not changed." }
-          : { ok: false, message: "Enter the Rapsheet key first." },
+          : { ok: false, message: "Enter the AtherCrypt key first." },
       connectGoogleDrive: async () => ({ ok: true, message: "Google Drive connected." }),
       prepareGoogleDrive: async () => ({ ok: true, message: "Google Drive is ready for final setup." }),
       ensureDriveFolder: async () => ({ ok: true, message: "Drive folder ready." }),
@@ -113,10 +126,10 @@ const rapsheetApi =
   };
 
 const unlockSteps = [
-  ["VERIFYING RAPSHEET KEY", "CHECKING LOCAL DEVICE TOKEN"],
-  ["DERIVING RAPSHEET KEY", "EXPANDING ACCESS KEY MATERIAL"],
+  ["VERIFYING ATHERCRYPT KEY", "CHECKING LOCAL DEVICE TOKEN"],
+  ["DERIVING ATHERCRYPT KEY", "EXPANDING ACCESS KEY MATERIAL"],
   ["PULLING ENCRYPTED VAULT", "SYNCING CIPHERTEXT FROM GOOGLE DRIVE"],
-  ["MOUNTING RAPSHEET", "CREATING RAPSHEET DRIVE"],
+  ["MOUNTING ATHERCRYPT", "CREATING ATHERCRYPT DRIVE"],
 ];
 
 const SESSION_SECONDS = 60 * 60;
@@ -182,6 +195,7 @@ function App() {
   const [key, setKey] = useState("");
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [mountTransition, setMountTransition] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [processText, setProcessText] = useState(unlockSteps[0]);
   const [processProgress, setProcessProgress] = useState(0);
@@ -212,12 +226,94 @@ function App() {
   const [timeLimitMin, setTimeLimitMin] = useState(60);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [sessionTotal, setSessionTotal] = useState(SESSION_SECONDS * 1000);
+  const [syncing, setSyncing] = useState(false);
+  const [profilesStatus, setProfilesStatus] = useState({ activeId: "legacy", onboardingComplete: true, profiles: [] });
+  const [driveManagerOpen, setDriveManagerOpen] = useState(false);
+  const [driveManagerBusy, setDriveManagerBusy] = useState(false);
+  const [driveManagerMessage, setDriveManagerMessage] = useState("");
+  const [newDriveName, setNewDriveName] = useState("");
+  const [editingDriveId, setEditingDriveId] = useState("");
+  const [editingDriveName, setEditingDriveName] = useState("");
+  const activeProfileIdRef = useRef("legacy");
   const usbStatusRefreshRef = useRef(null);
   const mountStatusRefreshRef = useRef(null);
   const unlockInFlightRef = useRef(false);
+  const setupPreparationRef = useRef(false);
+
+  async function refreshProfiles() {
+    const status = await rapsheetApi.profiles.list();
+    if (status?.ok) {
+      activeProfileIdRef.current = status.activeId;
+      setProfilesStatus(status);
+    }
+    return status;
+  }
+
+  async function openDriveManager() {
+    if (busy || flushing) return;
+    setDriveManagerMessage("");
+    setSettingsOpen(false);
+    setKeyManagerOpen(false);
+    setDriveManagerOpen(true);
+    try { await refreshProfiles(); } catch {}
+  }
+
+  async function selectDrive(id) {
+    if (id === activeProfileIdRef.current) {
+      setDriveManagerOpen(false);
+      return;
+    }
+    setDriveManagerBusy(true);
+    try {
+      const response = await rapsheetApi.profiles.select(id);
+      if (!response.ok) setDriveManagerMessage(response.message || "Could not select Drive.");
+      else setDriveManagerOpen(false);
+    } catch (error) {
+      setDriveManagerMessage(error instanceof Error ? error.message : "Could not select Drive.");
+    } finally {
+      setDriveManagerBusy(false);
+    }
+  }
+
+  async function createDrive(name) {
+    const nextName = name.trim() || `Drive ${profilesStatus.profiles.length + 1}`;
+    setDriveManagerBusy(true);
+    try {
+      const response = await rapsheetApi.profiles.create(nextName);
+      if (!response.ok) {
+        setDriveManagerMessage(response.message || "Could not add Drive.");
+        return false;
+      }
+      setNewDriveName("");
+      setDriveManagerOpen(false);
+      return true;
+    } catch (error) {
+      setDriveManagerMessage(error instanceof Error ? error.message : "Could not add Drive.");
+      return false;
+    } finally {
+      setDriveManagerBusy(false);
+    }
+  }
+
+  async function saveDriveName(id) {
+    setDriveManagerBusy(true);
+    try {
+      const response = await rapsheetApi.profiles.rename(id, editingDriveName);
+      if (!response.ok) setDriveManagerMessage(response.message || "Could not rename Drive.");
+      else {
+        setProfilesStatus(response);
+        setEditingDriveId("");
+      }
+    } catch (error) {
+      setDriveManagerMessage(error instanceof Error ? error.message : "Could not rename Drive.");
+    } finally {
+      setDriveManagerBusy(false);
+    }
+  }
 
   useEffect(() => {
     (async () => {
+      await refreshProfiles();
       await restoreMountedSession();
       const status = await refreshSetupStatus();
       if (status?.setupComplete) refreshUsbKeyStatus();
@@ -226,8 +322,27 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const removeProfileChanged = rapsheetApi.profiles.onChanged((payload) => {
+      activeProfileIdRef.current = payload.activeId;
+      const switchingDuringUnlock = unlockInFlightRef.current;
+      setupPreparationRef.current = false;
+      if (!switchingDuringUnlock) setReady(false);
+      setProfilesStatus(payload);
+      setDriveManagerOpen(false);
+      setSettingsOpen(false);
+      setKeyManagerOpen(false);
+      if (!switchingDuringUnlock) applyLockedState("", { refreshUsb: false });
+      void (async () => {
+        await refreshSetupStatus(true);
+        await refreshUsbKeyStatus();
+        setReady(true);
+      })();
+    });
+
     const removeMounted = rapsheetApi.onAutoMounted((payload) => {
       setBusy(false);
+      setMountTransition(false);
+      setSyncing(false);
       setManualLockOnly(true);
       setMountInfo({
         drive: payload.drive ?? "R:",
@@ -235,20 +350,23 @@ function App() {
       });
       setSecondsLeft(SESSION_SECONDS);
       setSessionEndsAt(0);
+      setSessionTotal(Number(payload.sessionDurationMs) || SESSION_SECONDS * 1000);
       setResult({ kind: "ready", message: "TRUSTED USB VERIFIED" });
       setSessionActive(true);
     });
 
     const removeState = rapsheetApi.onAutoMountState((payload) => {
       if (payload.state === "mounting") {
-        setProcessText(["TRUSTED USB DETECTED", "MOUNTING RAPSHEET"]);
+        setMountTransition(true);
+        setProcessText(["TRUSTED USB DETECTED", "MOUNTING ATHERCRYPT"]);
         setProcessProgress(70);
         setBusy(true);
         setResult(null);
       }
 
       if (payload.state === "locking") {
-        setProcessText(["DISMOUNTING RAPSHEET", "SYNCING ENCRYPTED DATA TO GOOGLE DRIVE"]);
+        setMountTransition(false);
+        setProcessText(["DISMOUNTING ATHERCRYPT", "SYNCING ENCRYPTED DATA TO GOOGLE DRIVE"]);
         setProcessProgress(50);
         setBusy(true);
         setResult(null);
@@ -256,46 +374,73 @@ function App() {
       }
 
       if (payload.state === "error") {
-        setBusy(false);
-        setResult({ kind: "error", message: payload.message ?? "Rapsheet operation failed." });
+        setMountTransition(false);
+        void restoreMountedSession().then((mounted) => {
+          if (!mounted) {
+            applyLockedState(payload.message ?? "AtherCrypt operation failed.", {
+              kind: "error",
+              refreshUsb: false,
+            });
+          }
+        });
       }
     });
 
     const removeLocked = rapsheetApi.onAutoLocked((payload) => {
-      setBusy(false);
-      setFlushing(false);
-      setSessionActive(false);
-      setSecondsLeft(SESSION_SECONDS);
-      setSessionEndsAt(0);
-      setManualLockOnly(false);
-      setMountInfo(null);
-      setResult({ kind: "locked", message: payload?.message ?? "Rapsheet locked." });
-      setKey("");
-      setKeyManagerOpen(false);
-      refreshUsbKeyStatus();
+      applyLockedState(payload?.message ?? "AtherCrypt locked.", {
+        kind: payload?.pendingSync ? "error" : "locked",
+      });
     });
 
     const removeExpired = rapsheetApi.onSessionExpired((payload) => {
-      setBusy(false);
-      setFlushing(false);
-      setSessionActive(false);
-      setSecondsLeft(SESSION_SECONDS);
-      setSessionEndsAt(0);
-      setManualLockOnly(false);
-      setMountInfo(null);
-      setResult({ kind: "locked", message: payload?.message ?? "Session expired." });
-      setKey("");
-      setKeyManagerOpen(false);
-      refreshUsbKeyStatus();
+      applyLockedState(payload?.message ?? "Session expired.", {
+        kind: payload?.pendingSync ? "error" : "locked",
+      });
+    });
+
+    const removeUnmounted = rapsheetApi.onDriveUnmounted((payload) => {
+      if (payload.profileId !== activeProfileIdRef.current) return;
+      applyLockedState("", { refreshUsb: false });
+      setSyncing(Boolean(payload.syncing));
+    });
+
+    const removeSyncState = rapsheetApi.onSyncState((payload) => {
+      if (payload.profileId !== activeProfileIdRef.current) return;
+      setSyncing(payload.state === "syncing");
+      if (payload.state === "sync-pending") {
+        setResult({ kind: "error", message: payload.message || "Encrypted changes are pending sync." });
+      }
+      void refreshProfiles();
     });
 
     return () => {
+      removeProfileChanged();
       removeMounted();
       removeState();
       removeLocked();
       removeExpired();
+      removeUnmounted();
+      removeSyncState();
     };
   }, []);
+
+  function applyLockedState(message = "", options = {}) {
+    setBusy(false);
+    setMountTransition(false);
+    setFlushing(false);
+    setSessionActive(false);
+    setSecondsLeft(SESSION_SECONDS);
+    setSessionEndsAt(0);
+    setSessionTotal(SESSION_SECONDS * 1000);
+    setManualLockOnly(false);
+    setMountInfo(null);
+    setResult(message ? { kind: options.kind ?? "locked", message } : null);
+    setKey("");
+    setKeyManagerOpen(false);
+    setSettingsOpen(false);
+    setDriveManagerOpen(false);
+    if (options.refreshUsb !== false) void refreshUsbKeyStatus();
+  }
 
   async function refreshSetupStatus(localOnly = false) {
     try {
@@ -305,18 +450,24 @@ function App() {
     } catch (error) {
       setResult({
         kind: "error",
-        message: error instanceof Error ? error.message : "Could not read Rapsheet setup status.",
+        message: error instanceof Error ? error.message : "Could not read AtherCrypt setup status.",
       });
       return setupStatus;
     }
   }
 
-  async function refreshUsbKeyStatus() {
-    if (usbStatusRefreshRef.current) return usbStatusRefreshRef.current;
+  async function refreshUsbKeyStatus(options = {}) {
+    if (usbStatusRefreshRef.current) {
+      if (!options.includeDrives || usbStatusRefreshRef.current.includeDrives) {
+        return usbStatusRefreshRef.current.promise;
+      }
+      await usbStatusRefreshRef.current.promise;
+    }
 
     const refresh = (async () => {
       try {
-        const status = { ...EMPTY_USB_STATUS, ...((await rapsheetApi.getUsbKeyStatus()) ?? {}) };
+        const status = { ...EMPTY_USB_STATUS, ...((await rapsheetApi.getUsbKeyStatus(options)) ?? {}) };
+        if (status.profileId && status.profileId !== activeProfileIdRef.current) return status;
         setUsbStatus(status);
         setSelectedKeyDrive((current) => {
           const drives = status.removableDrives ?? [];
@@ -330,11 +481,11 @@ function App() {
       }
     })();
 
-    usbStatusRefreshRef.current = refresh;
+    usbStatusRefreshRef.current = { promise: refresh, includeDrives: Boolean(options.includeDrives) };
     try {
       return await refresh;
     } finally {
-      if (usbStatusRefreshRef.current === refresh) usbStatusRefreshRef.current = null;
+      if (usbStatusRefreshRef.current?.promise === refresh) usbStatusRefreshRef.current = null;
     }
   }
 
@@ -344,12 +495,16 @@ function App() {
     const refresh = (async () => {
       try {
         const mountStatus = await rapsheetApi.getMountStatus();
-        if (mountStatus?.mounting) {
+        if (mountStatus?.checkingUsb || mountStatus?.mounting) {
           if (!unlockInFlightRef.current) {
             setSessionActive(false);
             setFlushing(false);
-            setProcessText(["MOUNTING RAPSHEET", "PREPARING RAPSHEET DRIVE"]);
-            setProcessProgress(70);
+            setProcessText(
+              mountStatus.checkingUsb
+                ? ["CHECKING ATHERCRYPT KEY", "LOOKING FOR TRUSTED USB"]
+                : ["MOUNTING ATHERCRYPT", "PREPARING ATHERCRYPT DRIVE"],
+            );
+            setProcessProgress(mountStatus.checkingUsb ? 35 : 70);
             setResult(null);
             setBusy(true);
           }
@@ -365,9 +520,12 @@ function App() {
             setMountInfo(null);
             setManualLockOnly(false);
           }
-          if (mountStatus?.state === "error") {
-            setBusy(false);
-            setResult({ kind: "error", message: mountStatus.message || "Rapsheet mount failed." });
+          setSyncing(Boolean(mountStatus?.syncing));
+          if (mountStatus?.state === "error" || mountStatus?.state === "sync-pending") {
+            applyLockedState(mountStatus.message || "AtherCrypt mount failed.", {
+              kind: "error",
+              refreshUsb: false,
+            });
           } else {
             setBusy(false);
           }
@@ -382,10 +540,12 @@ function App() {
         });
         setManualLockOnly(restoredManualLockOnly);
         setSessionEndsAt(restoredEndsAt);
-        setSessionTotal(restoredEndsAt ? Math.max(1, restoredEndsAt - Date.now()) : SESSION_SECONDS * 1000);
+        setSessionTotal(Number(mountStatus.sessionDurationMs) || SESSION_SECONDS * 1000);
         setSecondsLeft(restoredEndsAt ? Math.max(0, Math.ceil((restoredEndsAt - Date.now()) / 1000)) : SESSION_SECONDS);
         setResult({ kind: "ready", message: "SESSION VERIFIED" });
         setSessionActive(true);
+        setMountTransition(false);
+        setSyncing(false);
         setBusy(false);
         setFlushing(false);
         return true;
@@ -438,8 +598,9 @@ function App() {
     const usingUsbUnlock = usbUnlockReady && !key;
     unlockInFlightRef.current = true;
     setBusy(true);
+    setMountTransition(true);
     setResult(null);
-    setProcessText(usingUsbUnlock ? ["USB KEY DETECTED", "OPENING RAPSHEET"] : unlockSteps[0]);
+    setProcessText(usingUsbUnlock ? ["USB KEY DETECTED", "OPENING ATHERCRYPT"] : unlockSteps[0]);
     setProcessProgress(18);
 
     try {
@@ -447,12 +608,16 @@ function App() {
       setProcessText(usingUsbUnlock ? ["USB KEY VERIFIED", "RESTORING ENCRYPTED DRIVE"] : unlockSteps[1]);
       setProcessProgress(42);
       await delay(40);
-      setProcessText(usingUsbUnlock ? ["MOUNTING RAPSHEET", "STARTING FIXED DRIVE"] : unlockSteps[2]);
+      setProcessText(usingUsbUnlock ? ["MOUNTING ATHERCRYPT", "STARTING FIXED DRIVE"] : unlockSteps[2]);
       setProcessProgress(62);
-      const response = await rapsheetApi.unlock(key);
+      const response = await rapsheetApi.unlock(key, { manualLockOnly });
 
       if (!response.ok) {
-        setResult({ kind: "error", message: response.message });
+        if (response.locked) {
+          applyLockedState(response.message, { kind: "error" });
+        } else {
+          setResult({ kind: "error", message: response.message });
+        }
         return;
       }
 
@@ -466,21 +631,23 @@ function App() {
       const endsAt = Number(response.sessionEndsAt) || (responseManualLockOnly ? 0 : Date.now() + SESSION_SECONDS * 1000);
       setManualLockOnly(responseManualLockOnly);
       setSessionEndsAt(endsAt);
-      setSessionTotal(endsAt ? Math.max(1, endsAt - Date.now()) : SESSION_SECONDS * 1000);
+      setSessionTotal(Number(response.sessionDurationMs) || SESSION_SECONDS * 1000);
       setSecondsLeft(endsAt ? Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)) : SESSION_SECONDS);
       setResult({ kind: "ready", message: response.message ?? "SESSION VERIFIED" });
       setSessionActive(true);
+      setSyncing(false);
       await delay(80);
     } finally {
       unlockInFlightRef.current = false;
       setBusy(false);
+      setMountTransition(false);
     }
   }
 
   async function lockSession(message = "") {
     if (flushing) return;
     setFlushing(true);
-    setProcessText(["DISMOUNTING RAPSHEET", "SYNCING ENCRYPTED DATA TO GOOGLE DRIVE"]);
+    setProcessText(["DISMOUNTING ATHERCRYPT", "SYNCING ENCRYPTED DATA TO GOOGLE DRIVE"]);
     setProcessProgress(12);
 
     let progress = 12;
@@ -493,20 +660,18 @@ function App() {
       const response = await rapsheetApi.lockSession();
       if (response && !response.ok) {
         setProcessProgress(0);
-        setResult({ kind: "error", message: response.message ?? "Could not sync and lock Rapsheet." });
+        if (response.locked) {
+          applyLockedState(response.message ?? "AtherCrypt is locked with encrypted changes pending sync.", {
+            kind: "error",
+          });
+        } else {
+          setResult({ kind: "error", message: response.message ?? "Could not sync and lock AtherCrypt." });
+        }
         return;
       }
       setProcessProgress(100);
       await delay(50);
-      setSessionActive(false);
-      setSecondsLeft(SESSION_SECONDS);
-      setSessionEndsAt(0);
-      setManualLockOnly(false);
-      setMountInfo(null);
-      setResult({ kind: "locked", message });
-      setKeyManagerOpen(false);
-      setKey("");
-      await refreshUsbKeyStatus();
+      applyLockedState(message, { kind: "locked" });
     } finally {
       window.clearInterval(progressTimer);
       setFlushing(false);
@@ -543,7 +708,7 @@ function App() {
 
   async function saveSetupKey() {
     if (setupKey !== setupKeyConfirm) {
-      setSetupMessage("Rapsheet keys do not match.");
+      setSetupMessage("AtherCrypt keys do not match.");
       return;
     }
 
@@ -551,10 +716,10 @@ function App() {
     setSetupBusy(true);
     setSetupFallbackCommand("");
     try {
-      setSetupMessage("Creating Rapsheet key...");
+      setSetupMessage("Creating AtherCrypt key...");
       const keyResponse = await rapsheetApi.setup.setRapsheetKey(newKey);
       if (!keyResponse.ok) {
-        setSetupMessage(keyResponse.message ?? "Could not create the Rapsheet key.");
+        setSetupMessage(keyResponse.message ?? "Could not create the AtherCrypt key.");
         return;
       }
 
@@ -572,11 +737,7 @@ function App() {
         setSetupMessage("Install WinFsp to finish setup.");
         return;
       }
-
-      setSetupMessage("Finishing setup...");
-      const completed = await rapsheetApi.setup.complete();
-      setSetupMessage(completed.message ?? (completed.ok ? "Setup complete." : "Could not finish setup."));
-      if (completed.ok) await refreshSetupStatus(true);
+      setSetupMessage("Encrypted storage is ready. Finish setup to continue.");
     } catch (error) {
       setSetupMessage(error instanceof Error ? error.message : "Could not finish first-time setup.");
     } finally {
@@ -606,8 +767,33 @@ function App() {
     }
   }
 
-  async function finishSetup() {
-    await runSetupStep("Finishing setup...", rapsheetApi.setup.complete);
+  async function completeSelectedDriveSetup() {
+    setSetupBusy(true);
+    try {
+      const completed = await rapsheetApi.setup.complete();
+      if (!completed.ok) {
+        setSetupMessage(completed.message || "Could not finish this Drive.");
+        return;
+      }
+      await refreshSetupStatus(true);
+    } catch (error) {
+      setSetupMessage(error instanceof Error ? error.message : "Could not finish this Drive.");
+    } finally {
+      setSetupBusy(false);
+    }
+  }
+
+  async function continueSetup() {
+    const response = await rapsheetApi.profiles.finishOnboarding();
+    if (!response.ok) {
+      setSetupMessage(response.message || "Could not finish first-time setup.");
+      return;
+    }
+    setProfilesStatus(response);
+  }
+
+  async function addAnotherDriveFromSetup() {
+    await createDrive(`Drive ${profilesStatus.profiles.length + 1}`);
   }
 
   async function connectAndPrepareGoogleDrive() {
@@ -641,7 +827,8 @@ function App() {
   }
 
   async function prepareGoogleDrive() {
-    await runSetupStep("Setting up Google Drive...", rapsheetApi.setup.prepareGoogleDrive);
+    setupPreparationRef.current = true;
+    return runSetupStep("Setting up Google Drive...", rapsheetApi.setup.prepareGoogleDrive);
   }
 
   async function addUsbKeyFromManager() {
@@ -657,7 +844,7 @@ function App() {
       setKeyManagerMessage(response.ok ? "USB key added." : response.message ?? "USB key could not be added.");
       if (response.ok) setKeyManagerView("keys");
       await refreshSetupStatus();
-      await refreshUsbKeyStatus();
+      await refreshUsbKeyStatus({ includeDrives: true });
     } catch (error) {
       setKeyManagerMessage(error instanceof Error ? error.message : "USB key could not be added.");
     } finally {
@@ -673,7 +860,7 @@ function App() {
       setKeyManagerMessage(response.ok ? "USB key removed." : response.message ?? "USB key could not be removed.");
       if (response.ok) setKeyManagerView("keys");
       await refreshSetupStatus();
-      await refreshUsbKeyStatus();
+      await refreshUsbKeyStatus({ includeDrives: true });
     } catch (error) {
       setKeyManagerMessage(error instanceof Error ? error.message : "USB key could not be removed.");
     } finally {
@@ -685,7 +872,10 @@ function App() {
   const setupDriveConnected = Boolean(setupStatus?.remoteConfigured);
   const setupDriveReady = Boolean(setupStatus?.remoteConfigured && setupStatus?.folderReady);
   const encryptedStorageReady = Boolean(setupStatus?.encryptedStorageReady);
-  const modeClass = setupIncomplete ? "setup-mode" : busy || flushing ? "processing-mode" : sessionActive ? "session-mode" : "locked-mode";
+  const showDriveChoice = !setupIncomplete && !profilesStatus.onboardingComplete;
+  const modeClass = driveManagerOpen ? "manager-mode" : setupIncomplete || showDriveChoice ? "setup-mode" : busy || flushing || mountTransition ? "processing-mode" : sessionActive ? "session-mode" : "locked-mode";
+  const activeProfileName = profilesStatus.profiles.find((profile) => profile.id === profilesStatus.activeId)?.name || "Drive 1";
+  const canChangeDrive = !sessionActive && !syncing && !busy && !flushing;
   const idleIsError = result?.kind === "error";
   const setupMessageIsError = Boolean(setupMessage && !setupBusy && /could not|denied|failed|invalid|not found|error/i.test(setupMessage));
   const keyManagerMessageIsError = /could not|denied|failed|invalid|not|remove one|supports/i.test(keyManagerMessage);
@@ -696,12 +886,28 @@ function App() {
     selectedKeyDrive && usbStatus.keys?.some((usbKey) => usbKey.detectedDrive === selectedKeyDrive),
   );
   const activeSetupStep = !setupDriveConnected
-    ? { label: "Connect Google Drive", detail: "Link the Drive account used for Rapsheet." }
+    ? { label: "Connect Google Drive", detail: "Link a Google account to this Drive." }
     : !setupDriveReady
-      ? { label: "Setting up Google Drive", detail: "Preparing Rapsheet storage in the linked Drive." }
+      ? { label: "Setting up Google Drive", detail: "Preparing encrypted storage in the linked Drive." }
       : !setupStatus.rapsheetKeyConfigured
-        ? { label: "Create Rapsheet key", detail: "Choose the key you will use to unlock this Drive." }
+        ? { label: "Create AtherCrypt key", detail: "Choose the key you will use to unlock this Drive." }
         : { label: "Final setup", detail: "Complete the remaining local requirement." };
+
+  useEffect(() => {
+    if (
+      !ready ||
+      !setupIncomplete ||
+      !setupDriveConnected ||
+      setupDriveReady ||
+      setupBusy ||
+      setupPreparationRef.current
+    ) {
+      return;
+    }
+
+    setupPreparationRef.current = true;
+    void runSetupStep("Setting up Google Drive...", rapsheetApi.setup.prepareGoogleDrive);
+  }, [ready, setupIncomplete, setupDriveConnected, setupDriveReady, setupBusy]);
 
   useEffect(() => {
     if (setupIncomplete || sessionActive || flushing) return undefined;
@@ -736,7 +942,7 @@ function App() {
     setKeyManagerOpen(true);
     setKeyManagerView(view);
     setKeyManagerMessage("");
-    refreshUsbKeyStatus();
+    refreshUsbKeyStatus({ includeDrives: true, force: true });
   }
 
   function closeKeyManager() {
@@ -746,6 +952,7 @@ function App() {
   }
 
   async function openSettings() {
+    setDriveManagerOpen(false);
     setSettingsOpen(true);
     setSettingsMessage("");
     setConfirmDisconnect(false);
@@ -782,11 +989,11 @@ function App() {
   async function disconnectAccount() {
     if (!confirmDisconnect) {
       setConfirmDisconnect(true);
-      setSettingsMessage("Click again to reset Rapsheet and set up another account.");
+      setSettingsMessage("Click again to reset this Drive's local setup. Other Drives stay intact.");
       return;
     }
     setSettingsBusy(true);
-    setSettingsMessage("Resetting Rapsheet data...");
+    setSettingsMessage("Resetting this Drive's local setup...");
     try {
       const response = await rapsheetApi.setup.resetAccount();
       setSettingsBusy(false);
@@ -796,11 +1003,11 @@ function App() {
       setManualLockOnly(false);
       setMountInfo(null);
       setKey("");
-      setResult(response?.ok ? null : { kind: "error", message: response?.message || "Could not reset Rapsheet data." });
+      setResult(response?.ok ? null : { kind: "error", message: response?.message || "Could not reset this Drive." });
       await refreshSetupStatus(true);
     } catch (error) {
       setSettingsBusy(false);
-      setSettingsMessage(error instanceof Error ? error.message : "Could not reset Rapsheet data.");
+      setSettingsMessage(error instanceof Error ? error.message : "Could not reset this Drive.");
     }
   }
 
@@ -808,7 +1015,7 @@ function App() {
     if (!settingsOpen) return null;
 
     return (
-      <div className="key-manager-panel settings-panel" role="dialog" aria-label="Rapsheet settings">
+      <div className="key-manager-panel settings-panel" role="dialog" aria-label="AtherCrypt settings">
         <div className="key-manager-head">
           <strong>SETTINGS</strong>
           <button type="button" aria-label="Close settings" onClick={closeSettings}>
@@ -829,7 +1036,7 @@ function App() {
           </label>
 
           <div className="settings-field">
-            <strong>Session time limit (5–180 min)</strong>
+            <strong>Session time limit (5-180 min)</strong>
             <div className="settings-field-row">
               <input
                 type="number"
@@ -867,6 +1074,72 @@ function App() {
     );
   }
 
+  function renderDriveManager() {
+    return (
+      <section className="access-panel drive-manager-page" aria-label="Drive manager">
+        <div className="drive-manager-header">
+          <strong>DRIVE MANAGER</strong>
+          <button type="button" aria-label="Close Drive manager" onClick={() => setDriveManagerOpen(false)}>
+            <X size={16} />
+          </button>
+        </div>
+        <div className="drive-manager-list">
+          {profilesStatus.profiles.map((profile) => (
+            <div className={`drive-manager-row ${profile.id === profilesStatus.activeId ? "selected" : ""}`} key={profile.id}>
+              <HardDrive size={17} />
+              <div className="drive-manager-identity">
+                {editingDriveId === profile.id ? (
+                  <input
+                    aria-label="Drive name"
+                    value={editingDriveName}
+                    maxLength={40}
+                    onChange={(event) => setEditingDriveName(event.target.value)}
+                    onKeyDown={(event) => { if (event.key === "Enter") void saveDriveName(profile.id); }}
+                  />
+                ) : <strong>{profile.name}</strong>}
+                <em>{profile.configurationError ? "CONFIG ERROR" : profile.pendingSync ? "SYNC PENDING" : profile.ready ? "READY" : "SETUP"}</em>
+              </div>
+              <button
+                type="button"
+                className="drive-row-icon"
+                aria-label={editingDriveId === profile.id ? "Save Drive name" : `Rename ${profile.name}`}
+                disabled={driveManagerBusy}
+                onClick={() => {
+                  if (editingDriveId === profile.id) void saveDriveName(profile.id);
+                  else { setEditingDriveId(profile.id); setEditingDriveName(profile.name); }
+                }}
+              >
+                {editingDriveId === profile.id ? <Check size={16} /> : <Pencil size={16} />}
+              </button>
+              <button
+                type="button"
+                className="drive-row-select"
+                disabled={driveManagerBusy || !canChangeDrive || profile.configurationError}
+                onClick={() => selectDrive(profile.id)}
+              >
+                {profile.id === profilesStatus.activeId ? "OPEN" : "SELECT"}
+              </button>
+            </div>
+          ))}
+        </div>
+        <form className="drive-manager-add" onSubmit={(event) => { event.preventDefault(); void createDrive(newDriveName); }}>
+          <input
+            aria-label="New Drive name"
+            placeholder={`DRIVE ${profilesStatus.profiles.length + 1}`}
+            value={newDriveName}
+            maxLength={40}
+            onChange={(event) => setNewDriveName(event.target.value)}
+            disabled={driveManagerBusy || !canChangeDrive}
+          />
+          <button type="submit" disabled={driveManagerBusy || !canChangeDrive}>
+            <Plus size={16} /> ADD DRIVE
+          </button>
+        </form>
+        <div className="drive-manager-message" role="status">{driveManagerMessage}</div>
+      </section>
+    );
+  }
+
   function renderKeyManager() {
     if (!keyManagerOpen || busy || flushing) return null;
     const keyCount = usbStatus.keyCount ?? 0;
@@ -875,7 +1148,7 @@ function App() {
     const canAddKey = Boolean(selectedKeyDrive && (keyCount < maxKeys || selectedDriveHasAllowedKey));
 
     return (
-      <div className="key-manager-panel" role="dialog" aria-label="Rapsheet key manager">
+      <div className="key-manager-panel" role="dialog" aria-label="AtherCrypt key manager">
         <div className="key-manager-head">
           {keyManagerView === "keys" ? (
             <button type="button" aria-label="Back to add key" onClick={() => setKeyManagerView("add")}>
@@ -903,7 +1176,12 @@ function App() {
                   </option>
                 ))}
               </select>
-              <button type="button" disabled={keyManagerBusy} aria-label="Refresh USB keys" onClick={refreshUsbKeyStatus}>
+              <button
+                type="button"
+                disabled={keyManagerBusy}
+                aria-label="Refresh USB keys"
+                onClick={() => refreshUsbKeyStatus({ includeDrives: true, force: true })}
+              >
                 <RefreshCw size={14} />
               </button>
             </div>
@@ -957,9 +1235,12 @@ function App() {
         <div className="scanlines" />
         <div className="top-bar">
           <div>
-            <h1>RAPSHEET</h1>
+            <h1>ATHERCRYPT</h1>
           </div>
           <div className="window-controls">
+            <button type="button" className="drive-selector" aria-label={`Drive manager, ${activeProfileName} selected`} onClick={openDriveManager}>
+              <HardDrive size={15} /> <span>{activeProfileName}</span>
+            </button>
             <button type="button" aria-label="Settings" onClick={openSettings}>
               <Settings size={14} />
             </button>
@@ -971,11 +1252,11 @@ function App() {
 
         <div className="rapsheet-grid">
           {renderSettings()}
-          {!ready ? null : setupIncomplete ? (
+          {!ready ? null : driveManagerOpen ? renderDriveManager() : setupIncomplete ? (
             <section className="access-panel setup-panel">
                 <div className="panel-title">
                   <Rocket size={20} />
-                  <span>Set up Rapsheet</span>
+                  <span>Set up AtherCrypt</span>
               </div>
 
               <div className="setup-action">
@@ -1007,9 +1288,9 @@ function App() {
                   </button>
                 ) : null}
 
-                {setupDriveConnected && !setupDriveReady ? (
-                  <button type="button" disabled={setupBusy} onClick={prepareGoogleDrive}>
-                    SET UP GOOGLE DRIVE
+                {setupDriveConnected && !setupDriveReady && !setupBusy && setupPreparationRef.current ? (
+                  <button type="button" onClick={prepareGoogleDrive}>
+                    RETRY GOOGLE DRIVE SETUP
                   </button>
                 ) : null}
 
@@ -1037,7 +1318,7 @@ function App() {
                           value={setupKey}
                           onChange={(event) => setSetupKey(event.target.value)}
                           autoComplete="new-password"
-                          placeholder="SET RAPSHEET KEY"
+                          placeholder="SET ATHERCRYPT KEY"
                           disabled={setupBusy}
                         />
                       </div>
@@ -1055,7 +1336,7 @@ function App() {
                     </div>
                     <button
                       type="button"
-                      disabled={setupBusy || setupKey.length < 8 || setupKeyConfirm.length < 8}
+                      disabled={setupBusy || setupKey.length < 12 || setupKeyConfirm.length < 12}
                       onClick={saveSetupKey}
                     >
                       <LockKeyholeOpen size={18} />
@@ -1097,8 +1378,8 @@ function App() {
 
                 {setupReadyForFinish ? (
                   <div className="setup-options">
-                    <button type="button" disabled={setupBusy} onClick={finishSetup}>
-                      FINISH SETUP
+                    <button type="button" disabled={setupBusy} onClick={completeSelectedDriveSetup}>
+                      FINISH DRIVE SETUP
                     </button>
                   </div>
                 ) : null}
@@ -1113,6 +1394,18 @@ function App() {
                 <div className="fallback-command">{setupFallbackCommand}</div>
               ) : null}
             </section>
+          ) : showDriveChoice ? (
+            <section className="access-panel drive-choice-page">
+              <HardDrive size={28} />
+              <strong>{activeProfileName} READY</strong>
+              <div className="drive-choice-actions">
+                <button type="button" disabled={driveManagerBusy} onClick={addAnotherDriveFromSetup}>
+                  <Plus size={16} /> ADD ANOTHER DRIVE
+                </button>
+                <button type="button" disabled={driveManagerBusy} onClick={continueSetup}>CONTINUE</button>
+              </div>
+              <div className="drive-manager-message" role="status">{driveManagerMessage}</div>
+            </section>
           ) : sessionActive && !flushing ? (
             <section className="access-panel session-panel">
               <div className="session-core">
@@ -1120,7 +1413,8 @@ function App() {
                   <ShieldCheck size={38} />
                 </div>
                 <div>
-                  <strong>RAPSHEET MOUNTED</strong>
+                  <strong>ATHERCRYPT MOUNTED</strong>
+                  <em>{activeProfileName}</em>
                 </div>
               </div>
 
@@ -1150,9 +1444,9 @@ function App() {
             </section>
           ) : (
             <section className="access-panel compact-access-panel">
-              {!busy && !flushing ? (
+              {!busy && !flushing && !mountTransition ? (
                 <form onSubmit={unlock} className="access-form">
-                  <label htmlFor="rapsheet-key">ENTER RAPSHEET KEY</label>
+                  <label htmlFor="rapsheet-key">ENTER ATHERCRYPT KEY</label>
                   <div className="key-field">
                     <KeyRound size={21} />
                     <input
@@ -1162,7 +1456,8 @@ function App() {
                       onChange={(event) => setKey(event.target.value)}
                       autoFocus
                       autoComplete="current-password"
-                      placeholder={usbUnlockReady ? "PASSWORD OPTIONAL" : "ENTER RAPSHEET KEY"}
+                      placeholder={usbUnlockReady ? "PASSWORD OPTIONAL" : "ENTER ATHERCRYPT KEY"}
+                      disabled={syncing}
                     />
                   </div>
 
@@ -1183,20 +1478,22 @@ function App() {
                     </label>
                   )}
 
-                  {usbKeyDetected ? (
+                  {usbKeyDetected && !syncing ? (
                     <div className="usb-detect-row detected">
                       <Usb size={16} />
-                      <strong>RAPSHEET KEY DETECTED</strong>
+                      <strong>ATHERCRYPT KEY DETECTED</strong>
                     </div>
                   ) : null}
 
-                  <button className="primary-unlock" disabled={busy} type="submit">
+                  {syncing ? <div className="sync-notice" role="status">SYNCING ENCRYPTED CHANGES</div> : null}
+
+                  <button className="primary-unlock" disabled={busy || syncing} type="submit">
                     {usbUnlockReady && !key ? "UNLOCK WITH USB" : "UNLOCK"}
                   </button>
                 </form>
               ) : null}
 
-              {busy || flushing ? (
+              {busy || flushing || mountTransition ? (
                 <div className="process-panel active">
                   <div className="process-copy">
                     <strong>{processText[0]}</strong>

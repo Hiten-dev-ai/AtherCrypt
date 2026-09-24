@@ -1,13 +1,15 @@
 {
-  "name": "rapsheet",
+  "name": "athercrypt",
   "version": "0.1.0",
-  "description": "Rapsheet is a portable USB unlocker for an encrypted Google Drive-backed workspace.",
+  "description": "AtherCrypt mounts encrypted Google Drive-backed workspaces with optional USB unlock.",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5288 && electron .\"",
     "dev:hidden": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5288 && electron . --hidden\"",
     "dev:test": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5288 && cross-env RAPSHEET_TEST_MODE=1 electron .\"",
     "build": "vite build",
+    "clean": "node scripts/clean.cjs",
+    "check:project": "node scripts/check-project.cjs",
     "build:icons": "node scripts/make-simple-icon.cjs && node scripts/make-icons.cjs",
     "dist": "npm run dist:win:all",
     "dist:win:prepare": "npm run vendor:deps && npm run build && npm run build:icons",
@@ -16,14 +18,18 @@
     "dist:win:all": "npm run dist:win:prepare && cross-env CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win nsis --arm64 && cross-env CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win nsis --x64",
     "pack": "npm run vendor:deps && npm run build && npm run build:icons && cross-env CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --dir",
     "preview": "vite preview --host 127.0.0.1",
-    "lint": "node --check electron/main.cjs && node --check electron/preload.cjs && node --check scripts/vendor-deps.cjs && node --check scripts/make-simple-icon.cjs && node --check scripts/make-icons.cjs && node --check scripts/remove-installed.cjs",
+    "lint": "node --check electron/main.cjs && node --check electron/preload.cjs && node --check electron/profiles.cjs && node --check electron/remote-metadata.cjs && node --check scripts/vendor-deps.cjs && node --check scripts/make-simple-icon.cjs && node --check scripts/make-icons.cjs && node --check scripts/remove-installed.cjs && node --check scripts/reset-state.cjs && node --check scripts/clean.cjs && node --check scripts/check-project.cjs",
+    "test": "node --test tests/*.test.cjs",
+    "test:mount:local": "node tests/local-mount.integration.cjs",
     "remove:installed": "node scripts/remove-installed.cjs",
+    "remove:installed:purge": "node scripts/remove-installed.cjs --purge-data",
     "reset:state": "node scripts/reset-state.cjs",
-    "vendor:deps": "node scripts/vendor-deps.cjs"
+    "vendor:deps": "node scripts/vendor-deps.cjs",
+    "verify": "npm run lint && npm run test && npm run check:project && npm run build"
   },
   "build": {
     "appId": "com.rapsheet.app",
-    "productName": "Rapsheet",
+    "productName": "AtherCrypt",
     "directories": {
       "output": "release"
     },
@@ -57,12 +63,12 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Rapsheet",
+      "shortcutName": "AtherCrypt",
       "useZip": true,
       "differentialPackage": false,
       "include": "scripts/installer.nsh",
-      "deleteAppDataOnUninstall": true,
-      "artifactName": "Rapsheet-Setup-${version}-${arch}.${ext}"
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "AtherCrypt-Setup-${version}-${arch}.${ext}"
     }
   },
   "keywords": [],

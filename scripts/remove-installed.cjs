@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const childProcess = require("node:child_process");
 const os = require("node:os");
+const purgeData = process.argv.includes("--purge-data");
 
 if (process.platform !== "win32") {
   console.log("No installed Windows copy to remove on this platform.");
@@ -20,11 +21,14 @@ const programsDir = path.join(appData, "Microsoft", "Windows", "Start Menu", "Pr
 const startupDir = path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup");
 
 const installDirs = [
+  path.join(localAppData, "Programs", "AtherCrypt"),
   path.join(localAppData, "Programs", "Rapsheet"),
   path.join(localAppData, "Programs", "Rapsheet Vault"),
 ];
 
 const settingsDirs = [
+  path.join(appData, "AtherCrypt"),
+  path.join(localAppData, "AtherCrypt"),
   path.join(appData, "rapsheet"),
   path.join(appData, "Rapsheet"),
   path.join(localAppData, "rapsheet"),
@@ -32,20 +36,28 @@ const settingsDirs = [
 ];
 
 const startupShortcuts = [
+  path.join(startupDir, "AtherCrypt.lnk"),
   path.join(startupDir, "Rapsheet.lnk"),
   path.join(startupDir, "Rapsheet Vault.lnk"),
 ];
 
 const appShortcuts = [
+  path.join(programsDir, "AtherCrypt.lnk"),
   path.join(programsDir, "Rapsheet.lnk"),
   path.join(programsDir, "Rapsheet Vault.lnk"),
   ...desktopDirs.flatMap((desktopDir) => [
+    path.join(desktopDir, "AtherCrypt.lnk"),
     path.join(desktopDir, "Rapsheet.lnk"),
     path.join(desktopDir, "Rapsheet Vault.lnk"),
   ]),
 ];
 
-const removalTargets = [...startupShortcuts, ...appShortcuts, ...installDirs, ...settingsDirs];
+const removalTargets = [
+  ...startupShortcuts,
+  ...appShortcuts,
+  ...installDirs,
+  ...(purgeData ? settingsDirs : []),
+];
 const allowedTargets = new Set(removalTargets.map((target) => path.resolve(target).toLowerCase()));
 
 function isInside(parent, target) {
@@ -64,14 +76,29 @@ function removePath(target) {
   if (!allowedRoots.some((root) => fs.existsSync(root) && (resolved === fs.realpathSync(root) || isInside(fs.realpathSync(root), resolved)))) {
     throw new Error(`Refusing to remove path outside allowed install/startup roots: ${resolved}`);
   }
-  fs.rmSync(resolved, { recursive: true, force: true });
+  fs.rmSync(resolved, {
+    recursive: true,
+    force: true,
+    maxRetries: 30,
+    retryDelay: 200,
+  });
   return true;
 }
 
 function stopInstalledProcesses() {
+  childProcess.spawnSync("taskkill.exe", ["/F", "/IM", "AtherCrypt.exe", "/T"], {
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: "ignore",
+  });
+  childProcess.spawnSync("taskkill.exe", ["/F", "/IM", "Rapsheet.exe", "/T"], {
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: "ignore",
+  });
   const script = [
     "Get-Process -ErrorAction SilentlyContinue",
-    "Where-Object { $_.ProcessName -in @('Rapsheet', 'Rapsheet Vault') }",
+    "Where-Object { $_.ProcessName -in @('AtherCrypt', 'Rapsheet', 'Rapsheet Vault') }",
     "Stop-Process -Force -ErrorAction SilentlyContinue",
   ].join(" | ");
   childProcess.spawnSync("powershell.exe", ["-NoProfile", "-Command", script], {
@@ -92,7 +119,7 @@ foreach ($root in $uninstallRoots) {
   if (!(Test-Path $root)) { continue }
   Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
     $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-    $isRapsheet = $props.DisplayName -match '^Rapsheet(\\s|$)' -or $props.UninstallString -match '\\\\Rapsheet\\\\' -or $_.PSChildName -match 'rapsheet'
+    $isRapsheet = $props.DisplayName -match '^(AtherCrypt|Rapsheet)(\\s|$)' -or $props.UninstallString -match '\\\\(AtherCrypt|Rapsheet)\\\\' -or $_.PSChildName -match '(athercrypt|rapsheet)'
     if ($isRapsheet) {
       try {
         Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction Stop
@@ -105,7 +132,7 @@ foreach ($root in $uninstallRoots) {
 }
 $startupApproved = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder'
 if (Test-Path $startupApproved) {
-  foreach ($name in @('Rapsheet.lnk', 'Rapsheet Vault.lnk')) {
+  foreach ($name in @('AtherCrypt.lnk', 'Rapsheet.lnk', 'Rapsheet Vault.lnk')) {
     if ($null -ne (Get-ItemProperty -LiteralPath $startupApproved -Name $name -ErrorAction SilentlyContinue)) {
       try {
         Remove-ItemProperty -LiteralPath $startupApproved -Name $name -Force -ErrorAction Stop
@@ -137,6 +164,7 @@ const removedRegistry = removeRegistryEntries();
 
 console.log(
   removed || removedRegistry
-    ? `Removed ${removed} installed Rapsheet path(s) and ${removedRegistry} registry item(s).`
-    : "No installed Rapsheet copy found.",
+    ? `Removed ${removed} installed AtherCrypt/Rapsheet path(s) and ${removedRegistry} registry item(s).`
+    : "No installed AtherCrypt copy found.",
 );
+console.log(purgeData ? "AtherCrypt app data was purged." : "AtherCrypt app data was preserved for reinstall.");

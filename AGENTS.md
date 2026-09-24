@@ -1,0 +1,6 @@
+# AtherCrypt repository navigation
+
+- Before editing project code, read `docs/PROJECT_MAP.md` and start with its change-routing table.
+- Open the mapped files and named functions/selectors, then verify the current implementation and immediate callers. Do not rely on the map as a substitute for reading code.
+- Search the whole repository only when the map is missing, stale, or the change crosses an unmapped boundary. Update the map when file ownership or a workflow changes.
+- Keep existing user data and unrelated working-tree changes intact. Follow any host-level command instructions supplied for the workspace.

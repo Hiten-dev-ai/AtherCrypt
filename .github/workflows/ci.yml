@@ -1,0 +1,46 @@
+name: AtherCrypt CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: athercrypt-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+  package:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:win:all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: athercrypt-windows-${{ github.ref_name }}
+          path: |
+            release/AtherCrypt-Setup-*-arm64.exe
+            release/AtherCrypt-Setup-*-x64.exe
+          if-no-files-found: error
+          retention-days: 14
