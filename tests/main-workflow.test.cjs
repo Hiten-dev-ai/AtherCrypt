@@ -4,13 +4,14 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
 const { createRequire } = require("node:module");
 
 const mainPath = path.resolve(__dirname, "../electron/main.cjs");
 const source = fs.readFileSync(mainPath, "utf8");
 const localRequire = createRequire(mainPath);
 
-function harness(t, { usb = false, mountFails = false } = {}) {
+function harness(t, { usb = false, mountFails = false, spawnAuth } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "athercrypt-workflow-"));
   const handlers = new Map();
   const calls = [];
@@ -38,7 +39,7 @@ function harness(t, { usb = false, mountFails = false } = {}) {
   const context = vm.createContext({
     require: (name) => {
       if (name === "electron") return electron;
-      if (name === "./profiles.cjs") return { ...localRequire(name), loadCatalog: () => ({ activeId: "legacy", profiles: [] }) };
+      if (name === "node:child_process" && spawnAuth) return { ...localRequire(name), spawn: spawnAuth };
       return localRequire(name);
     },
     __dirname: path.dirname(mainPath), process: { ...process, on() {} }, Buffer, URL, Error, console,
@@ -237,7 +238,7 @@ for (const mode of ["cloud-vfs", "local-copy"]) {
   });
 }
 
-test("disconnect preserves local files and other profiles while resetting only selected setup", async (t) => {
+test("disconnect removes the last entry without resetting its metadata or reusing old caches", async (t) => {
   const app = harness(t);
   vm.runInContext(`
     saveDeviceConfig(__config);
@@ -250,11 +251,149 @@ test("disconnect preserves local files and other profiles while resetting only s
   `, app.context);
   const response = await app.invoke("profiles:disconnect", "legacy");
   assert.equal(response.ok, true, response.message);
-  assert.equal(vm.runInContext("fs.readFileSync(path.join(localSecureDir(), 'fixture.bin'), 'utf8')", app.context), "ciphertext-fixture");
-  assert.equal(vm.runInContext("fs.readFileSync(path.join(rcloneVfsCacheDir(), 'fixture.bin'), 'utf8')", app.context), "cache-fixture");
+  assert.notEqual(response.activeId, "legacy");
+  assert.equal(response.profiles.length, 1);
+  assert.equal(response.onboardingComplete, false);
+  assert.equal(vm.runInContext("fs.readFileSync(path.join(profileStateDir('legacy'), 'secure', 'fixture.bin'), 'utf8')", app.context), "ciphertext-fixture");
+  assert.equal(vm.runInContext("fs.readFileSync(path.join(profileStateDir('legacy'), 'vfs-cache', 'fixture.bin'), 'utf8')", app.context), "cache-fixture");
   assert.equal(vm.runInContext("fs.readFileSync(deviceConfigPath('11111111-1111-1111-1111-111111111111'), 'utf8')", app.context), "other-profile-fixture");
-  assert.equal(vm.runInContext("fs.existsSync(privateRcloneConfigPath())", app.context), false);
-  assert.equal(vm.runInContext("__real.loadDeviceConfig().googleDrive.encryptionMode", app.context), "");
+  assert.equal(vm.runInContext("fs.existsSync(path.join(profileStateDir('legacy'), 'rclone.conf'))", app.context), false);
+  assert.equal(vm.runInContext("__real.loadDeviceConfig('legacy').googleDrive.remote", app.context), "rapsheet_drive");
+});
+
+test("disconnect of Drive 2 returns to the previous ready Drive without transient profile events", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    createDriveProfile('Drive 2');
+    driveProfilesStatus = () => ({ activeId: profileCatalog.activeId, onboardingComplete: true,
+      profiles: profileCatalog.profiles.map(profile => ({ ...profile, ready: true })) });
+    notifyRenderer = (event, status) => __calls.push(event + ':' + status.activeId);
+  `, app.context);
+  const id = vm.runInContext("activeProfileId", app.context);
+  const response = await app.invoke("profiles:disconnect", id);
+  assert.equal(response.ok, true, response.message);
+  assert.equal(response.activeId, "legacy");
+  assert.equal(response.profiles.length, 1);
+  assert.deepEqual(app.calls, ["rapsheet:profile-changed:legacy"]);
+});
+
+test("disconnect refuses an inactive Drive with a pending recovery record", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    createDriveProfile('Drive 2');
+    globalThis.__second = activeProfileId;
+    fs.writeFileSync(localSessionPath(), '{}');
+    activeProfileId = 'legacy';
+  `, app.context);
+  const id = vm.runInContext("__second", app.context);
+  const response = await app.invoke("profiles:disconnect", id);
+  assert.equal(response.ok, false);
+  assert.match(response.message, /pending changes/);
+  assert.equal(vm.runInContext("profileCatalog.profiles.length", app.context), 2);
+});
+
+test("missing publisher configuration fails before launching Google sign-in", async (t) => {
+  const app = harness(t);
+  vm.runInContext("publisherGoogleClient = () => null", app.context);
+  const response = await app.invoke("setup:connect-google-drive");
+  assert.equal(response.ok, false);
+  assert.match(response.message, /publisher must supply/);
+  assert.equal(vm.runInContext("googleDriveAuthProc", app.context), null);
+});
+
+test("dirty inactive Drive caches block removal without changing credentials or catalog", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    createDriveProfile('Drive 2');
+    globalThis.__second = activeProfileId;
+    fs.writeFileSync(privateRcloneConfigPath(), 'preserved-credential');
+    const metadata = path.join(rcloneVfsCacheDir(CLOUD_VFS), 'vfsMeta');
+    fs.mkdirSync(metadata, { recursive: true });
+    fs.writeFileSync(path.join(metadata, 'fixture'), JSON.stringify({ Dirty: true }));
+    activeProfileId = 'legacy';
+  `, app.context);
+  const response = await app.invoke("profiles:disconnect", vm.runInContext("__second", app.context));
+  assert.equal(response.ok, false);
+  assert.match(response.message, /unsaved files/);
+  assert.equal(vm.runInContext("profileCatalog.profiles.length", app.context), 2);
+  assert.equal(vm.runInContext("fs.readFileSync(path.join(profileStateDir(__second), 'rclone.conf'), 'utf8')", app.context), "preserved-credential");
+});
+
+test("native Google sign-in cancellation kills only the auth child and preserves working credentials", async (t) => {
+  let child;
+  let args;
+  const app = harness(t, { spawnAuth: (_command, input) => {
+    args = input;
+    child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => { child.emit("close", null); return true; };
+    return child;
+  } });
+  vm.runInContext(`
+    publisherGoogleClient = () => ({ client_id: '123456789-fixture.apps.googleusercontent.com', client_secret: 'fixture-secret' });
+    writeRcloneConfigSection('rapsheet_drive', { type: 'drive', token: 'old-token' });
+    globalThis.__original = fs.readFileSync(privateRcloneConfigPath(), 'utf8');
+  `, app.context);
+  const attempt = app.invoke("google-oauth:use-publisher");
+  for (let index = 0; !child && index < 100; index++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(child, "Native authentication child did not start.");
+  assert.deepEqual(Array.from(args.slice(2)), ["config", "reconnect", "rapsheet_drive:", "--auto-confirm"]);
+  assert.doesNotMatch(args.join(" "), /fixture-secret|old-token/);
+  assert.equal((await app.invoke("rapsheet:unlock", "fixture-password")).ok, false);
+  assert.equal((await app.invoke("profiles:disconnect", "legacy")).ok, false);
+  await app.invoke("setup:cancel-connect");
+  const response = await attempt;
+  assert.equal(response.ok, false);
+  assert.equal(response.cancelled, true);
+  assert.equal(vm.runInContext("fs.readFileSync(privateRcloneConfigPath(), 'utf8') === __original", app.context), true);
+  assert.equal(vm.runInContext("fs.readdirSync(profileStateDir()).some(file => file.includes('.auth-'))", app.context), false);
+});
+
+test("a nominal auth success without a token cannot replace working credentials", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    publisherGoogleClient = () => ({ client_id: '123456789-fixture.apps.googleusercontent.com', client_secret: 'fixture-secret' });
+    writeRcloneConfigSection('rapsheet_drive', { type: 'drive', token: 'old-token' });
+    authenticateGoogleDrive = async () => ({ ok: true });
+  `, app.context);
+  const response = await app.invoke("google-oauth:use-publisher");
+  assert.equal(response.ok, false);
+  assert.match(response.message, /authorization/);
+  assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_drive.token", app.context), "old-token");
+});
+
+test("reauthorization checks the same vault and preserves device and crypt data", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    __config.security = { cryptSalt: 'a'.repeat(32), rapsheetKeyHash: 'b'.repeat(64), usbKeyHashes: ['c'.repeat(64)] };
+    saveDeviceConfig(__config);
+    globalThis.__before = fs.readFileSync(deviceConfigPath(), 'utf8');
+    writeRcloneConfigSection('rapsheet_drive', { type: 'drive', token: 'old-token' });
+    writeRcloneConfigSection('rapsheet_secure', { type: 'crypt', password: 'crypt-secret', password2: 'salt-secret' });
+    publisherGoogleClient = () => ({ client_id: '123456789-fixture.apps.googleusercontent.com', client_secret: 'fixture-secret' });
+    authenticateGoogleDrive = async file => {
+      const section = parseRcloneConfig(file).rapsheet_drive;
+      writeRcloneConfigSection('rapsheet_drive', { ...section, token: 'new-token' }, file);
+      return { ok: true };
+    };
+    runRclone = async (args, options) => {
+      if (args[0] === 'lsjson') return { status: 0, stdout: JSON.stringify([{ IsDir: true, Name: 'AtherCrypt' }]) };
+      if (args[0] === 'cat') return { status: 0, stdout: JSON.stringify({ security: __config.security }) };
+      throw new Error('Unexpected command');
+    };
+  `, app.context);
+  const response = await app.invoke("google-oauth:use-publisher");
+  assert.equal(response.ok, true, response.message);
+  assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_drive.token", app.context), "new-token");
+  assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_secure.password", app.context), "crypt-secret");
+  assert.equal(vm.runInContext("fs.readFileSync(deviceConfigPath(), 'utf8') === __before", app.context), true);
+  vm.runInContext("readRemoteSetupMetadata = async () => ({ security: { cryptSalt: 'd'.repeat(32), rapsheetKeyHash: 'e'.repeat(64) } })", app.context);
+  const wrong = await app.invoke("google-oauth:use-publisher");
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.message, /does not contain the selected vault/);
+  assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_drive.token", app.context), "new-token");
+  assert.equal(vm.runInContext("fs.readFileSync(deviceConfigPath(), 'utf8') === __before", app.context), true);
 });
 
 test("cloud lock does not push a stale local vault and retains marker when uploads fail", async (t) => {

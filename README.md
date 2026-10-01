@@ -4,9 +4,9 @@ AtherCrypt is a Windows Electron app that mounts an encrypted Google Drive-backe
 
 ## Workflows
 
-1. Connect a Google account for the selected Drive. AtherCrypt restores existing setup metadata when present, or asks for a new AtherCrypt password and confirmation for an empty account.
+1. Connect a Google account for the selected Drive using the publisher's bundled Desktop OAuth client. Normal users only sign in with Google; they do not create their own OAuth projects. AtherCrypt restores existing setup metadata when present, or asks for a new AtherCrypt password and confirmation for an empty account.
 2. A new setup copies source files into encrypted storage without deleting the originals. Final setup offers **Start with Windows**; install WinFsp if required, then finish that Drive's setup. Recognized older `Rapsheet` vault folders are renamed to `AtherCrypt` during setup or the next unlock; file contents are not rewritten.
-3. On first run, choose **Add another Drive** or **Continue**. Later, use **Drive Manager** to add, select, rename, and disconnect accounts. Disconnect requires confirmation and a locked, fully synced Drive; it preserves Google Drive files and local caches. Each profile has isolated credentials, encryption metadata, caches, and recovery marker. Only one profile mounts at `R:` at a time.
+3. On first run, choose **Add another Drive** or **Continue**. Later, use **Drive Manager** to add, select, rename, and disconnect accounts. Disconnect requires confirmation and a locked, fully synced Drive; it removes the entry and credentials but preserves Google Drive files, local metadata, and caches. It returns to a remaining ready Drive, or to isolated first-time setup after removing the last Drive. Each profile has isolated credentials, encryption metadata, caches, and recovery marker. Only one profile mounts at `R:` at a time.
 4. Unlock with the selected Drive's password, or with one of its registered USB keys. A USB key is optional; up to three keys can be registered for each Drive. A key for a different configured vault selects that vault before USB unlock. After connecting a vault on another PC, its registered USB key can unlock it there.
 5. Lock drains pending VFS writes and dismounts `R:`. Local-copy uploads ciphertext in the background after dismount; Cloud VFS finishes uploads before clean dismount. Open dirty files block clean locking. Profile/mode switching remains disabled until recovery and sync finish. Failed uploads preserve cache and the recovery marker.
 6. After an interrupted session, AtherCrypt replays the original mode's pending cache before proceeding. Local-copy then uploads recovered ciphertext before pulling remote changes; Cloud VFS never pushes a stale local ciphertext tree. Never delete the cache or recovery marker while sync is pending.
@@ -14,11 +14,11 @@ AtherCrypt is a Windows Electron app that mounts an encrypted Google Drive-backe
 
 In **Settings**, turn **Cloud VFS** on for on-demand encrypted Drive access, or off for a full local ciphertext copy. This per-profile preference can change only while locked with no pending sync. New profiles default to Cloud VFS; existing profiles retain local-copy until changed. Cloud mount skips downloading the entire vault, but uncached reads and pending uploads still depend on the network. Local-copy pulls remote changes before mount. Initial setup encryption can still take time. Automatic Explorer opening follows the mounted screen; manual **OPEN** works immediately.
 
-Cloud VFS coalesces closed-file saves for two seconds, caps API request bursts, and limits connection/inactivity retries. Lock makes queued closed files eligible for upload immediately, then verifies the cache is clean before dismounting. Directory creation, uncached reads, and remote renames still require Google responses; this is not an offline local disk. Google API quota failures are reported separately from encryption/password failures. The shared rclone OAuth client is being retired during 2026; a dedicated OAuth client and sufficient project quota are required for reliable cloud access. See [rclone's client setup](https://rclone.org/drive/#making-your-own-client-id) and [measured diagnostics](docs/DIAGNOSTICS.md). Throttling cannot bypass an exhausted project quota.
+Cloud VFS coalesces closed-file saves for two seconds, caps API request bursts, and limits connection/inactivity retries. Lock makes queued closed files eligible for upload immediately, then verifies the cache is clean before dismounting. Directory creation, uncached reads, and remote renames still require Google responses; this is not an offline local disk. Google API quota failures are reported separately from encryption/password failures. Existing shared-client connections remain usable but can be moved to publisher sign-in through **Settings > Google Connection > Advanced > Use AtherCrypt**, without resetting the vault. An optional Desktop client JSON import is also in Advanced. Reauthorization checks the same vault before replacing credentials. Cloud VFS still unlocks with a vault password or registered USB key, not an OAuth client secret. See [publisher configuration and its current prerequisite](docs/GOOGLE_OAUTH.md) and [measured diagnostics](docs/DIAGNOSTICS.md). Throttling and changing client IDs cannot bypass an exhausted project quota.
 
 ## Storage
 
-For existing installations, writable data stays in `%APPDATA%\Rapsheet\state` after the app rename. A clean installation uses `%APPDATA%\AtherCrypt\state`. The first Drive uses the existing state root so upgrades do not move data; additional Drives live under `state\profiles\<id>`. `state\profiles.json` stores Drive names and selection.
+For existing installations, writable data stays in `%APPDATA%\Rapsheet\state` after the app rename. A clean installation uses `%APPDATA%\AtherCrypt\state`. The initial legacy Drive uses the existing state root so upgrades do not move data; additional Drives and fresh replacements after disconnect live under `state\profiles\<id>`. `state\profiles.json` stores Drive names and selection.
 
 Each profile has `device.json`, `rclone.conf`, `secure\`, separate `vfs-cache\`/`cloud-vfs-cache\` directories, and `local-session.json`. `secure\` contains ciphertext, but VFS caches contain plaintext: protect local app data and disk. The `R:` mount exposes plaintext to current-user applications while unlocked. Cloud VFS uses ordinary remote deletion semantics, without the local-copy history-backup step. The Google Drive layout is:
 
@@ -62,11 +62,13 @@ npm run dev
 
 The source icon is `resources/icons/rapsheet-icon.png`; `npm run build:icons` converts it to the Windows ICO without regenerating the artwork. `npm run clean` removes only generated renderer/build output and preserves installers, credentials, and local state.
 
-Build both Windows installers with `npm run dist:win:all`:
+Publisher client configuration is required before packaging; see [Google OAuth](docs/GOOGLE_OAUTH.md). Then build both Windows installers with `npm run dist:win:all`:
 
 ```text
-release\AtherCrypt-Setup-0.1.2-arm64.exe
-release\AtherCrypt-Setup-0.1.2-x64.exe
+release\AtherCrypt-Setup-0.1.3-arm64.exe
+release\AtherCrypt-Setup-0.1.3-x64.exe
 ```
+
+Until publisher OAuth is configured, an explicitly limited ARM64 update for already-connected profiles is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.3-arm64-existing-accounts.exe`. This update preserves existing connections; it is not a setup-ready public installer. New accounts require publisher configuration or optional Advanced custom sign-in. Standard installers remain blocked without a valid publisher client.
 
 The installers bundle matching ARM64/x64 rclone binaries and WinFsp. `npm run verify` runs syntax checks, unit tests, project invariants, and the renderer build. See [the project map](docs/PROJECT_MAP.md) for change routing and data boundaries.

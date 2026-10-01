@@ -9,3 +9,4 @@ __pycache__/
 *.egg-info/
 .rapsheet/
 resources/.vendor-tmp/
+resources/oauth/google-client.json

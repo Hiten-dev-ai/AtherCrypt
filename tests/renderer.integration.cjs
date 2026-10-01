@@ -17,7 +17,7 @@ const server = http.createServer((request, response) => {
   response.end(fs.readFileSync(file));
 });
 
-function fixture({ stage = "complete" } = {}) {
+function fixture({ stage = "complete", driveCount = 2, activeSecond = false, publisherConfigured = true } = {}) {
   const subscribers = {};
   const subscribe = (name) => (callback) => { subscribers[name] = callback; return () => {}; };
   const status = {
@@ -26,17 +26,23 @@ function fixture({ stage = "complete" } = {}) {
     encryptedStorageReady: ["final", "complete"].includes(stage), winFspInstalled: true,
     startupInstalled: false, storageMode: "cloud-vfs",
   };
-  const profiles = { ok: true, activeId: "legacy", onboardingComplete: stage === "complete", profiles: [
+  const profiles = { ok: true, activeId: activeSecond ? "fixture-2" : "legacy", onboardingComplete: stage === "complete", profiles: [
     { id: "legacy", name: "Drive 1", ready: stage === "complete" },
     { id: "fixture-2", name: "Second account", ready: true },
-  ] };
+  ].slice(0, driveCount) };
   const mount = { mounted: false, mounting: false, checkingUsb: false, manualLockOnly: false, sessionEndsAt: 0, state: "idle" };
   const keys = [1, 2, 3].map((index) => ({ id: String(index), index, detected: index === 1, detectedDrive: index === 1 ? "E:\\" : "" }));
   let removed = false;
   const calls = [];
-  window.__fixture = { status, calls, subscribers, mount };
+  window.__fixture = { status, calls, subscribers, mount, profiles, oauthResult: { ok: true, message: "Google Drive sign-in updated." } };
   window.rapsheet = {
     initialSetupComplete: status.setupComplete,
+    googleOAuth: {
+      getStatus: async () => ({ ok: true, connected: status.remoteConfigured, source: "shared", publisherConfigured }),
+      reconnect: async () => { calls.push("oauth-reconnect"); return window.__fixture.oauthResult; },
+      usePublisher: async () => { calls.push("oauth-publisher"); return window.__fixture.oauthResult; },
+      importClient: async () => { calls.push("oauth-import"); return window.__fixture.oauthResult; },
+    },
     diagnostics: { export: async () => ({ ok: true, message: "Report saved." }), reportRendererEvent: async (code) => calls.push(code) },
     profiles: {
       list: async () => profiles, onChanged: subscribe("profile"),
@@ -49,14 +55,26 @@ function fixture({ stage = "complete" } = {}) {
         return payload;
       },
       finishOnboarding: async () => { profiles.onboardingComplete = true; return { ...profiles }; },
-      disconnect: async (id) => { calls.push(`disconnect:${id}`); return { ok: false, message: "Fixture disconnect blocked." }; },
+      disconnect: async (id) => {
+        calls.push(`disconnect:${id}`);
+        profiles.profiles = profiles.profiles.filter((profile) => profile.id !== id);
+        if (!profiles.profiles.length) {
+          profiles.profiles = [{ id: "fresh-fixture", name: "Drive 1", ready: false }];
+          profiles.activeId = "fresh-fixture";
+          profiles.onboardingComplete = false;
+          Object.assign(status, { setupComplete: false, remoteConfigured: false, folderReady: false, rapsheetKeyConfigured: false, encryptedStorageReady: false });
+        } else if (profiles.activeId === id) profiles.activeId = profiles.profiles[0].id;
+        const payload = { ...profiles };
+        subscribers.profile?.(payload);
+        return payload;
+      },
     },
     getSessionDuration: async () => 60,
     setSessionDuration: async (durationMin) => ({ ok: true, durationMin }),
     getStorageMode: async () => ({ ok: true, storageMode: status.storageMode }),
     setStorageMode: async (mode) => { status.storageMode = mode; calls.push(mode); return { ok: true, storageMode: mode }; },
     getMountStatus: async () => ({ ...mount }),
-    getUsbKeyStatus: async () => ({ ok: true, profileId: "legacy", maxKeys: 3, keyCount: keys.length, keys: [...keys], removableDrives: removed ? [] : ["E:\\"], trustedUsbPresent: false, usbUnlockReady: false }),
+    getUsbKeyStatus: async () => ({ ok: true, profileId: profiles.activeId, maxKeys: 3, keyCount: keys.length, keys: [...keys], removableDrives: removed ? [] : ["E:\\"], trustedUsbPresent: false, usbUnlockReady: false }),
     removeUsbKey: async (id) => { keys.splice(keys.findIndex((key) => key.id === id), 1); removed = true; return { ok: true }; },
     unlock: async (_password, options) => {
       mount.mounting = true;
@@ -123,6 +141,19 @@ async function main() {
     await page.waitForFunction(() => window.__fixture.status.storageMode === "local-copy");
     await settings.getByRole("checkbox", { name: "Cloud VFS" }).check();
     await capture(page, "settings");
+    await settings.getByRole("button", { name: "GOOGLE CONNECTION", exact: true }).click();
+    const connection = page.getByRole("dialog", { name: "Google connection" });
+    assert.equal(await connection.getByRole("textbox").count(), 0);
+    assert.equal(await connection.getByRole("button", { name: "IMPORT CLIENT JSON" }).isVisible(), false);
+    await capture(page, "google-connection");
+    await connection.getByText("Advanced", { exact: true }).click();
+    await capture(page, "google-advanced");
+    await page.evaluate(() => { window.__fixture.oauthResult = { ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." }; });
+    await connection.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).click();
+    await connection.getByText("Sign-in cancelled. Existing connection was kept.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.__fixture.status.setupComplete), true);
+    await page.getByRole("button", { name: "Close Google connection" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Close settings" }).click();
     await page.getByRole("button", { name: /^Drive manager,/ }).click();
     await page.getByRole("button", { name: "Rename Drive 1" }).click();
@@ -165,7 +196,7 @@ async function main() {
 
     const firstRun = await browser.newPage({ viewport: { width: 560, height: 320 } });
     firstRun.on("pageerror", (error) => errors.push(error.message));
-    await firstRun.addInitScript(fixture, { stage: "clean" });
+    await firstRun.addInitScript(fixture, { stage: "clean", driveCount: 1 });
     await firstRun.goto(url);
     await firstRun.getByRole("button", { name: "CONNECT GOOGLE DRIVE" }).waitFor();
     assert.equal(await firstRun.locator("#rapsheet-key").count(), 0);
@@ -184,8 +215,41 @@ async function main() {
     await firstRun.getByRole("button", { name: "ADD ANOTHER DRIVE" }).waitFor();
     await firstRun.getByRole("button", { name: "CONTINUE", exact: true }).click();
     await firstRun.getByRole("button", { name: "UNLOCK", exact: true }).waitFor();
+    await firstRun.getByRole("button", { name: /^Drive manager,/ }).click();
+    await firstRun.getByRole("button", { name: "Disconnect Drive 1" }).click();
+    await firstRun.getByRole("button", { name: "DISCONNECT", exact: true }).click();
+    await firstRun.getByRole("button", { name: "CONNECT GOOGLE DRIVE" }).waitFor();
+    assert.equal(await firstRun.getByRole("button", { name: "Close Drive manager" }).count(), 0);
+    assert.equal(await firstRun.evaluate(() => window.__fixture.profiles.activeId), "fresh-fixture");
+    await capture(firstRun, "disconnect-last-setup");
+
+    const secondDrive = await browser.newPage({ viewport: { width: 560, height: 320 } });
+    secondDrive.on("pageerror", (error) => errors.push(error.message));
+    await secondDrive.addInitScript(fixture, { activeSecond: true });
+    await secondDrive.goto(url);
+    await secondDrive.getByRole("button", { name: "UNLOCK", exact: true }).waitFor();
+    await secondDrive.getByRole("button", { name: /^Drive manager,/ }).click();
+    await secondDrive.getByRole("button", { name: "Disconnect Second account" }).click();
+    await secondDrive.getByRole("button", { name: "DISCONNECT", exact: true }).click();
+    await secondDrive.getByRole("button", { name: "UNLOCK", exact: true }).waitFor();
+    await capture(secondDrive, "disconnect-second-return");
+    assert.equal(await secondDrive.getByRole("button", { name: "CONNECT GOOGLE DRIVE" }).count(), 0);
+    assert.equal(await secondDrive.getByRole("button", { name: "Drive manager, Drive 1 selected" }).isVisible(), true);
+    await secondDrive.getByRole("button", { name: /^Drive manager,/ }).click();
+    assert.equal(await secondDrive.getByRole("button", { name: "Disconnect Second account" }).count(), 0);
+
+    const missingClient = await browser.newPage({ viewport: { width: 560, height: 320 } });
+    missingClient.on("pageerror", (error) => errors.push(error.message));
+    await missingClient.addInitScript(fixture, { stage: "clean", driveCount: 1, publisherConfigured: false });
+    await missingClient.goto(url);
+    await missingClient.getByRole("button", { name: "CONNECT GOOGLE DRIVE" }).waitFor();
+    await missingClient.getByRole("button", { name: "Settings", exact: true }).click();
+    await missingClient.getByRole("button", { name: "GOOGLE CONNECTION", exact: true }).click();
+    assert.equal(await missingClient.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).isDisabled(), true);
+    await missingClient.getByText("Advanced", { exact: true }).click();
+    await capture(missingClient, "publisher-not-configured");
     assert.deepEqual(errors, []);
-    for (const target of [page, firstRun]) {
+    for (const target of [page, firstRun, secondDrive, missingClient]) {
       assert.equal(await target.evaluate(() => window.__fixture.calls.some((code) => /^(csp-|renderer-error|renderer-rejection)/.test(code))), false);
     }
     console.log(`Renderer workflow fixtures passed. Screenshots: ${proof}`);

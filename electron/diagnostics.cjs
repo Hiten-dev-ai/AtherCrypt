@@ -6,6 +6,7 @@ const EVENTS = new Set(["runtime-start", "operation-start", "operation-finish", 
 const STATES = new Set(["idle", "mounting", "mounted", "locking", "syncing", "sync-pending", "error"]);
 const CODES = new Set(["none", "timeout", "rate-limit", "authorization", "network", "not-found", "winfsp", "busy", "invalid-key", "invalid-scope", "invalid-type", "syntax", "operation-failed", "renderer-error", "renderer-rejection", "csp-script", "csp-style", "csp-connect", "renderer-load", "renderer-crash"]);
 const OPERATIONS = new Set([
+  "google-oauth:get-status", "google-oauth:reconnect", "google-oauth:use-publisher", "google-oauth:import-client",
   "profiles:list", "profiles:create", "profiles:select", "profiles:rename", "profiles:disconnect", "profiles:finish-onboarding",
   "setup:get-status", "setup:set-rapsheet-key", "setup:encrypt-storage", "setup:connect-google-drive", "setup:cancel-connect", "setup:prepare-google-drive", "setup:ensure-drive-folder", "setup:test-mount", "setup:install-usb-key", "setup:install-startup-shortcut", "setup:set-startup-enabled", "setup:complete", "setup:install-winfsp", "setup:reset-account",
   "rapsheet:unlock", "rapsheet:lock-session", "rapsheet:open-mounted-drive", "rapsheet:remove-usb-key", "rapsheet:set-session-duration", "rapsheet:set-storage-mode",
@@ -21,7 +22,7 @@ function failureCode(value) {
   const text = String(value?.message || value?.stderr || "").toLowerCase();
   if (/ratelimitexceeded|quota exceeded|quotaexceeded|resource_exhausted|rate_limit_exceeded|\b429\b/.test(text)) return "rate-limit";
   if (/timed out|timeout/.test(text)) return "timeout";
-  if (/invalid_grant|oauth|authorization|access_denied/.test(text)) return "authorization";
+  if (/invalid_grant|oauth|authorization|access_denied|google.*sign-in/.test(text)) return "authorization";
   if (/dial tcp|network|no such host|connection reset|failed to connect/.test(text)) return "network";
   if (/winfsp|mount service/.test(text)) return "winfsp";
   if (/not found|enoent/.test(text)) return "not-found";

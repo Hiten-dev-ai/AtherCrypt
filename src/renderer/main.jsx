@@ -25,6 +25,12 @@ const rapsheetApi =
   window.rapsheet ??
   {
     initialSetupComplete: true,
+    googleOAuth: {
+      getStatus: async () => ({ ok: true, connected: false, source: "unconfigured", publisherConfigured: false }),
+      reconnect: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
+      usePublisher: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
+      importClient: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
+    },
     diagnostics: { export: async () => ({ ok: false, message: "Diagnostics require the desktop app." }), reportRendererEvent: async () => undefined },
     profiles: {
       list: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
@@ -246,6 +252,8 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState("");
+  const [settingsView, setSettingsView] = useState("general");
+  const [googleConnection, setGoogleConnection] = useState(null);
   const [timeLimitMin, setTimeLimitMin] = useState(60);
   const [confirmDisconnect, setConfirmDisconnect] = useState("");
   const [storageMode, setStorageMode] = useState("local-copy");
@@ -1018,19 +1026,45 @@ function App() {
     setDriveManagerOpen(false);
     setKeyManagerOpen(false);
     setSettingsOpen(true);
+    setSettingsView("general");
     setSettingsMessage("");
+    setGoogleConnection(null);
     try {
       const duration = await rapsheetApi.getSessionDuration();
       setTimeLimitMin(Number(duration) || 60);
       await refreshSetupStatus(true);
       const mode = await rapsheetApi.getStorageMode();
       if (mode.ok) setStorageMode(mode.storageMode);
+      const connection = await rapsheetApi.googleOAuth.getStatus();
+      if (connection.ok) setGoogleConnection(connection);
+      else setSettingsMessage(errorMessage(connection, "Could not read Google sign-in configuration."));
     } catch {}
   }
 
   function closeSettings() {
     setSettingsOpen(false);
     setSettingsMessage("");
+  }
+
+  async function updateGoogleConnection(action) {
+    if (settingsBusy || !canChangeDrive) return;
+    setSettingsBusy(true);
+    setSettingsMessage("Complete Google sign-in in your browser.");
+    try {
+      const response = await action();
+      setSettingsMessage(errorMessage(response, "Google sign-in did not complete."));
+      if (response.ok) {
+        setGoogleConnection(await rapsheetApi.googleOAuth.getStatus());
+        if (setupIncomplete) {
+          closeSettings();
+          await connectAndPrepareGoogleDrive();
+        }
+      }
+    } catch {
+      setSettingsMessage("Google sign-in failed. Existing connection was kept.");
+    } finally {
+      setSettingsBusy(false);
+    }
   }
 
   async function saveTimeLimit() {
@@ -1089,11 +1123,15 @@ function App() {
         return;
       }
       setReady(false);
+      setDriveManagerOpen(false);
+      setEditingDriveId("");
+      setConfirmDisconnect("");
       setProfilesStatus(response);
       activeProfileIdRef.current = response.activeId;
       applyLockedState("", { refreshUsb: false });
-      await refreshSetupStatus(true);
       setUsbStatus(EMPTY_USB_STATUS);
+      const status = await refreshSetupStatus(true);
+      if (status?.setupComplete) await refreshUsbKeyStatus();
       setSetupMessage("");
       setConfirmDisconnect("");
     } catch (error) {
@@ -1106,6 +1144,29 @@ function App() {
 
   function renderSettings() {
     if (!settingsOpen) return null;
+    if (settingsView === "google") return (
+      <div className="key-manager-panel settings-panel google-panel" role="dialog" aria-label="Google connection">
+        <div className="key-manager-head">
+          <strong>GOOGLE CONNECTION</strong>
+          <button type="button" aria-label="Close Google connection" title="Close Google connection" disabled={settingsBusy} onClick={closeSettings}><X size={14} /></button>
+        </div>
+        <div className="settings-body">
+          <div className="google-connection-status"><strong>{activeProfileName}</strong><span>{googleConnection?.connected ? { shared: "SHARED CLIENT", athercrypt: "ATHERCRYPT", custom: "CUSTOM CLIENT" }[googleConnection.source] : "NOT CONNECTED"}</span></div>
+          <div className="settings-field">
+            <button type="button" disabled={settingsBusy || !canChangeDrive || !googleConnection || (!googleConnection.connected && !googleConnection.publisherConfigured)} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.reconnect)}><Cloud size={16} /> SIGN IN WITH GOOGLE</button>
+          </div>
+          {!settingsBusy && <details className="google-advanced">
+            <summary>Advanced</summary>
+            <div className="settings-field settings-action-row">
+              {googleConnection?.publisherConfigured && googleConnection?.source !== "athercrypt" && <button type="button" disabled={settingsBusy || !canChangeDrive} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.usePublisher)}><RefreshCw size={15} /> USE ATHERCRYPT</button>}
+              <button type="button" disabled={settingsBusy || !canChangeDrive} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.importClient)}><FolderOpen size={15} /> IMPORT CLIENT JSON</button>
+            </div>
+          </details>}
+          {settingsBusy && <div className="settings-field"><button type="button" onClick={() => rapsheetApi.setup.cancelConnect()}>CANCEL SIGN-IN</button></div>}
+        </div>
+        <div className="key-manager-message google-message" role="status"><em title={settingsMessage}>{settingsMessage || (!googleConnection?.publisherConfigured ? "AtherCrypt sign-in is not configured in this build." : "")}</em></div>
+      </div>
+    );
 
     return (
       <div className="key-manager-panel settings-panel" role="dialog" aria-label="AtherCrypt settings">
@@ -1153,7 +1214,8 @@ function App() {
             </div>
           </div>
 
-          <div className="settings-field">
+          <div className="settings-field settings-action-row">
+            <button type="button" disabled={settingsBusy || startupPending} onClick={() => { setSettingsView("google"); setSettingsMessage(""); }}><Cloud size={15} /> GOOGLE CONNECTION</button>
             <button type="button" disabled={settingsBusy || startupPending} onClick={exportDiagnostics}>
               <Download size={15} /> EXPORT DIAGNOSTICS
             </button>

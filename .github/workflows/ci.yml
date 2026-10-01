@@ -35,6 +35,16 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Configure publisher Desktop OAuth client
+        shell: pwsh
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.ATHERCRYPT_GOOGLE_CLIENT_JSON }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GOOGLE_CLIENT_JSON)) {
+            throw 'Missing ATHERCRYPT_GOOGLE_CLIENT_JSON publisher configuration. See docs/GOOGLE_OAUTH.md.'
+          }
+          New-Item -ItemType Directory -Path resources/oauth -Force | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'resources/oauth/google-client.json'), $env:GOOGLE_CLIENT_JSON)
       - run: npm run dist:win:all
       - uses: actions/upload-artifact@v4
         with:

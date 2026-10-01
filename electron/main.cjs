@@ -12,6 +12,7 @@ const {
   loadCatalog,
   addProfile,
   selectProfile,
+  removeProfile,
   renameProfile,
   finishOnboarding,
   profileForUsbPayload,
@@ -21,6 +22,7 @@ const { ROOT_FOLDER, LEGACY_ROOT_FOLDER, planRootRename, rebaseLegacyFolder } = 
 const { createDiagnostics, failureCode } = require("./diagnostics.cjs");
 const { LOCAL_COPY, CLOUD_VFS, storageMode, sessionStorageMode, vfsMountArgs } = require("./mount-options.cjs");
 const { assertVfsCacheClean } = require("./vfs-cache.cjs");
+const { desktopClient, readDesktopClient, connectionStatus, replaceAuthorization } = require("./google-oauth.cjs");
 
 const legacyUserData = path.join(app.getPath("appData"), "Rapsheet");
 const userData = fs.existsSync(legacyUserData) ? legacyUserData : path.join(app.getPath("appData"), "AtherCrypt");
@@ -78,7 +80,7 @@ let winFspInstalledCached = false;
 let explorerOpenTimer = null;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 const sourceFingerprint = crypto.createHash("sha256");
-for (const file of ["main.cjs", "preload.cjs", "diagnostics.cjs"]) {
+for (const file of ["main.cjs", "preload.cjs", "diagnostics.cjs", "google-oauth.cjs"]) {
   sourceFingerprint.update(fs.readFileSync(path.join(__dirname, file)));
 }
 const diagnostics = gotSingleInstanceLock ? createDiagnostics({
@@ -235,8 +237,8 @@ function bundledWinFspInstallerPath() {
 function runRclone(args, options = {}) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const { timeoutMs = 0, ...spawnOptions } = options;
-    const proc = childProcess.spawn(bundledRclonePath(), ["--config", privateRcloneConfigPath(), ...args], {
+    const { timeoutMs = 0, configPath = privateRcloneConfigPath(), ...spawnOptions } = options;
+    const proc = childProcess.spawn(bundledRclonePath(), ["--config", configPath, ...args], {
       cwd: appRoot(),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -725,6 +727,38 @@ function renameDriveProfile(id, name) {
   return status;
 }
 
+async function disconnectDriveProfile(id) {
+  if (!profileCatalog.profiles.some((profile) => profile.id === id)) throw new Error("Drive profile not found.");
+  const directory = profileDirectory(stateDir(), id);
+  assertPathInsideState(directory);
+  if (fs.existsSync(path.join(directory, "local-session.json"))) {
+    throw new Error("Sync pending changes before removing this Drive. Cached files were preserved.");
+  }
+  for (const cache of ["vfs-cache", "cloud-vfs-cache"]) await assertVfsCacheClean(path.join(directory, cache));
+  const remaining = driveProfilesStatus().profiles.filter((profile) => profile.id !== id);
+  const preferred = [activeProfileId, profileCatalog.previousActiveId]
+    .find((candidate) => remaining.some((profile) => profile.id === candidate && profile.ready))
+    || remaining.find((profile) => profile.ready)?.id;
+  const configPath = path.join(directory, "rclone.conf");
+  const previous = fs.existsSync(configPath) ? fs.readFileSync(configPath) : null;
+  try {
+    fs.rmSync(configPath, { force: true });
+    profileCatalog = removeProfile(stateDir(), profileCatalog, id, preferred);
+  } catch (error) {
+    if (previous) fs.writeFileSync(configPath, previous, { mode: 0o600 });
+    throw error;
+  }
+  activeProfileId = profileCatalog.activeId;
+  ensureDeviceLayout();
+  trustedUsbWasPresent = false;
+  activeTrustedUsbKeyPath = "";
+  suppressAutoMountUntilUsbChange();
+  setMountState("idle");
+  const status = driveProfilesStatus();
+  notifyRenderer("rapsheet:profile-changed", status);
+  return { ok: true, message: "Drive removed. Google Drive files and local caches were preserved.", ...status };
+}
+
 function completeDriveOnboarding() {
   if (!hasLocalSetupReady()) throw new Error("Finish setup for the selected Drive first.");
   profileCatalog = finishOnboarding(stateDir(), profileCatalog);
@@ -940,38 +974,16 @@ function looksLikeGoogleAuthFailure(message) {
   ].some((pattern) => lower.includes(pattern));
 }
 
-function googleDriveAuthMessage(result) {
-  if (result.status === 124) {
-    return "Google Drive sign-in timed out or was cancelled. Try Connect Google Drive again.";
-  }
-
-  const message = rcloneFailureMessage(result, "Google Drive authorization did not complete.");
-  if (looksLikeGoogleAuthFailure(message)) {
-    return "Google Drive sign-in was cancelled or did not complete. Try Connect Google Drive again.";
-  }
-
-  return message;
-}
-
 async function deleteRcloneRemote(remote) {
   await runRclone(["config", "delete", remote], { timeoutMs: 8000 });
-}
-
-async function discardBrokenGoogleDriveRemote() {
-  await deleteRcloneRemote(RAPSHEET_REMOTE);
-  const config = loadDeviceConfig();
-  if (config.googleDrive.remote === RAPSHEET_REMOTE) {
-    config.googleDrive.remote = "";
-    saveDeviceConfig(config);
-  }
 }
 
 async function probeGoogleDriveRemote() {
   return runRclone(["lsf", `${RAPSHEET_REMOTE}:`, "--max-depth", "1"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
 }
 
-async function listRemoteRootEntries(remote) {
-  const result = await runRclone(["lsjson", `${remote}:`, "--dirs-only", "--no-modtime", "--no-mimetype"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+async function listRemoteRootEntries(remote, options = {}) {
+  const result = await runRclone(["lsjson", `${remote}:`, "--dirs-only", "--no-modtime", "--no-mimetype"], { ...options, timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
   if (result.status === 124) throw new Error("Google Drive did not respond while listing folders. Check the connection and retry.");
   if (result.status !== 0) throw new Error(rcloneFailureMessage(result, "Could not inspect Google Drive folders."));
   try {
@@ -1261,8 +1273,7 @@ function decryptUsbUnlockBundle(payload, identityHash) {
   }
 }
 
-function parseRcloneConfig() {
-  const configPath = privateRcloneConfigPath();
+function parseRcloneConfig(configPath = privateRcloneConfigPath()) {
   if (!fs.existsSync(configPath)) return {};
   const sections = {};
   let current = "";
@@ -1291,14 +1302,13 @@ function readCryptRemoteConfig(config) {
   };
 }
 
-function writeRcloneConfigSection(sectionName, values) {
+function writeRcloneConfigSection(sectionName, values, configPath = privateRcloneConfigPath()) {
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(sectionName)) {
     throw new Error("Invalid rclone remote name.");
   }
   if (Object.values(values).some((value) => /[\x00\r\n]/.test(String(value)))) {
     throw new Error("Invalid rclone remote configuration value.");
   }
-  const configPath = privateRcloneConfigPath();
   const lines = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8").split(/\r?\n/) : [];
   const nextLines = [];
   let skipping = false;
@@ -1417,7 +1427,7 @@ async function parseRemoteSetupMetadataResult(result) {
   }
 }
 
-async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHEET_CONFIG_FOLDER, rootEntries = null) {
+async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHEET_CONFIG_FOLDER, rootEntries = null, options = {}) {
   const paths = [
     remoteSetupMetadataPath(remote, folder),
     remoteSetupMetadataPath(remote, RAPSHEET_CONFIG_FOLDER),
@@ -1427,11 +1437,11 @@ async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHE
     legacyRemoteSetupMetadataPath(remote, LEGACY_RAPSHEET_FOLDER),
   ];
 
-  const roots = (rootEntries || await listRemoteRootEntries(remote)).map((entry) => entry.name);
+  const roots = (rootEntries || await listRemoteRootEntries(remote, options)).map((entry) => entry.name);
   for (const remotePath of [...new Set(paths)]) {
     const root = remotePath.slice(`${remote}:`.length).split("/")[0];
     if (!roots.includes(root)) continue;
-    const result = await runRclone(["cat", remotePath], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+    const result = await runRclone(["cat", remotePath], { ...options, timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
     if (result.status === 124) throw new Error("Google Drive did not respond while reading setup metadata. Check the connection and retry.");
     if (result.status !== 0 && !isMissingDrivePathResult(result)) {
       throw new Error(rcloneFailureMessage(result, "Could not read Google Drive setup metadata."));
@@ -2294,22 +2304,23 @@ function looksLikeGoogleAuthCancelled(result) {
   );
 }
 
-async function connectGoogleDrive() {
-  googleDriveAuthCancelled = false;
-  let createdRemote = false;
+function publisherGoogleClient() {
+  const file = isDev
+    ? process.env.ATHERCRYPT_GOOGLE_CLIENT_FILE || path.join(appRoot(), "resources", "oauth", "google-client.json")
+    : path.join(process.resourcesPath, "oauth", "google-client.json");
+  return readDesktopClient(file);
+}
 
-  if (await remoteExists()) {
-    const probe = await probeGoogleDriveRemote();
-    if (probe.status !== 0 && looksLikeGoogleAuthFailure(rcloneFailureMessage(probe, ""))) {
-      await discardBrokenGoogleDriveRemote();
-    }
-  }
+function googleConnectionStatus() {
+  const config = loadDeviceConfig();
+  return { ok: true, ...connectionStatus(parseRcloneConfig()[config.googleDrive.remote || RAPSHEET_REMOTE], publisherGoogleClient()) };
+}
 
-  if (!(await remoteExists())) {
-    const result = await new Promise((resolve) => {
+async function authenticateGoogleDrive(configPath, remote) {
+  const result = await new Promise((resolve) => {
       const proc = childProcess.spawn(
         bundledRclonePath(),
-        ["--config", privateRcloneConfigPath(), "config", "create", RAPSHEET_REMOTE, "drive", "scope", "drive", "config_is_local", "true", "--auto-confirm"],
+        ["--config", configPath, "config", "reconnect", `${remote}:`, "--auto-confirm"],
         { cwd: appRoot(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
       );
       googleDriveAuthProc = proc;
@@ -2317,6 +2328,7 @@ async function connectGoogleDrive() {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      let timedOut = false;
       const finish = (result) => {
         if (settled) return;
         settled = true;
@@ -2325,34 +2337,70 @@ async function connectGoogleDrive() {
       };
 
       const authTimeout = setTimeout(() => {
+        timedOut = true;
         try { proc.kill(); } catch {}
-        finish({ status: 124, stdout, stderr: "cancelled" });
       }, GOOGLE_DRIVE_AUTH_TIMEOUT_MS);
 
-      proc.stdout?.on("data", (chunk) => { stdout += chunk.toString(); });
-      proc.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
+      proc.stdout?.on("data", (chunk) => { stdout = (stdout + chunk.toString()).slice(-16384); });
+      proc.stderr?.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-16384); });
       proc.on("error", (error) => { clearTimeout(authTimeout); finish({ status: 1, stdout, stderr: error.message }); });
-      proc.on("close", (status) => { clearTimeout(authTimeout); finish({ status, stdout, stderr }); });
+      proc.on("close", (status) => { clearTimeout(authTimeout); finish({ status: timedOut ? 124 : status, stdout, stderr }); });
     });
 
-    if (googleDriveAuthCancelled || looksLikeGoogleAuthCancelled(result)) {
-      await discardBrokenGoogleDriveRemote();
-      return {
-        ok: false,
-        cancelled: true,
-        message: "",
-      };
-    }
+  if (googleDriveAuthCancelled) return { ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." };
+  if (result.status === 124) return { ok: false, message: "Google Drive sign-in timed out. Existing connection was kept. Try again." };
+  if (looksLikeGoogleAuthCancelled(result)) {
+    return { ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." };
+  }
+  if (result.status !== 0) return { ok: false, message: "Google Drive sign-in failed. Existing connection was kept. Try again." };
+  return { ok: true };
+}
 
-    if (result.status !== 0 || !(await remoteExists())) {
-      await discardBrokenGoogleDriveRemote();
-      return {
-        ok: false,
-        message: googleDriveAuthMessage(result),
-        fallbackCommand: `"${bundledRclonePath()}" --config "${privateRcloneConfigPath()}" config create ${RAPSHEET_REMOTE} drive scope drive config_is_local true --auto-confirm`,
-      };
+async function verifyGoogleDriveAuthorization(configPath, remote, config) {
+  if (!parseRcloneConfig(configPath)[remote]?.token) throw new Error("Google Drive sign-in did not return an authorization token.");
+  const options = { configPath };
+  const roots = await listRemoteRootEntries(remote, options);
+  const expected = vaultFingerprint(config);
+  if (expected) {
+    const metadata = await readRemoteSetupMetadata(remote, RAPSHEET_CONFIG_FOLDER, roots, options);
+    if (!metadata || vaultFingerprint({ security: metadata.security }) !== expected) {
+      throw new Error("This Google account does not contain the selected vault. Existing connection was kept. Add a separate Drive for another account.");
     }
+  }
+}
 
+async function authorizeGoogleDrive(client) {
+  if (!client) return { ok: false, message: "AtherCrypt Google sign-in is not configured in this build. The publisher must supply a Desktop OAuth client. Advanced custom sign-in is available in Settings." };
+  googleDriveAuthCancelled = false;
+  const config = loadDeviceConfig();
+  const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
+  for (const mode of [LOCAL_COPY, CLOUD_VFS]) await assertVfsCacheClean(rcloneVfsCacheDir(mode));
+  return replaceAuthorization({
+    configPath: privateRcloneConfigPath(),
+    prepare: (staged) => {
+      const previous = parseRcloneConfig(staged)[remote] || {};
+      const { token, client_id, client_secret, service_account_file, service_account_credentials, env_auth, ...options } = previous;
+      writeRcloneConfigSection(remote, { ...options, type: "drive", ...client, scope: "drive", config_is_local: "true" }, staged);
+    },
+    authenticate: (staged) => googleDriveAuthCancelled
+      ? { ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." }
+      : authenticateGoogleDrive(staged, remote),
+    verify: async (staged) => {
+      await verifyGoogleDriveAuthorization(staged, remote, config);
+      if (googleDriveAuthCancelled) throw new Error("Sign-in cancelled. Existing connection was kept.");
+    },
+  });
+}
+
+async function connectGoogleDrive() {
+  const existing = parseRcloneConfig()[RAPSHEET_REMOTE];
+  let createdRemote = false;
+  if (existing?.type === "drive" && existing.token) {
+    const probe = await probeGoogleDriveRemote();
+    if (probe.status !== 0) return { ok: false, message: "Google Drive could not be reached. Retry, or sign in again from Settings. Existing connection was kept." };
+  } else {
+    const response = await authorizeGoogleDrive(publisherGoogleClient());
+    if (!response.ok) return response;
     createdRemote = true;
   }
 
@@ -3657,9 +3705,7 @@ app.whenReady().then(() => {
   });
   registerTrustedHandler("profiles:disconnect", async (_event, id) => {
     assertProfileCanChange();
-    activateDriveProfile(id);
-    await runProfileAction(() => resetAccountForReconnect());
-    return { ok: true, message: "Account disconnected. Google Drive files were not removed.", ...driveProfilesStatus() };
+    return runProfileAction(() => disconnectDriveProfile(id));
   });
   registerTrustedHandler("profiles:finish-onboarding", () => {
     try { return { ok: true, ...completeDriveOnboarding() }; }
@@ -3669,7 +3715,35 @@ app.whenReady().then(() => {
   registerTrustedHandler("setup:get-status", (_event, options) => setupStatus(options));
   registerTrustedHandler("setup:set-rapsheet-key", (_event, key) => runProfileAction(() => setRapsheetKey(key)));
   registerTrustedHandler("setup:encrypt-storage", (_event, key) => runProfileAction(() => encryptStorageWithRapsheetKey(key)));
-  registerTrustedHandler("setup:connect-google-drive", () => runProfileAction(() => connectGoogleDrive()));
+  registerTrustedHandler("setup:connect-google-drive", () => {
+    assertProfileCanChange();
+    return runProfileAction(() => connectGoogleDrive());
+  });
+  registerTrustedHandler("google-oauth:get-status", () => googleConnectionStatus());
+  registerTrustedHandler("google-oauth:reconnect", () => {
+    assertProfileCanChange();
+    return runProfileAction(() => {
+      const current = parseRcloneConfig()[loadDeviceConfig().googleDrive.remote || RAPSHEET_REMOTE];
+      const publisher = publisherGoogleClient();
+      const client = current?.client_id && !/^202264815644(?:[.-])/.test(current.client_id)
+        ? desktopClient({ installed: current }) : publisher;
+      return authorizeGoogleDrive(client);
+    });
+  });
+  registerTrustedHandler("google-oauth:use-publisher", () => {
+    assertProfileCanChange();
+    return runProfileAction(() => authorizeGoogleDrive(publisherGoogleClient()));
+  });
+  registerTrustedHandler("google-oauth:import-client", () => {
+    assertProfileCanChange();
+    return runProfileAction(async () => {
+      const selected = await dialog.showOpenDialog(mainWindow, { title: "Google Desktop OAuth client", properties: ["openFile"], filters: [{ name: "Google client JSON", extensions: ["json"] }] });
+      if (selected.canceled || !selected.filePaths[0]) return { ok: false, cancelled: true, message: "Existing connection was kept." };
+      const client = readDesktopClient(selected.filePaths[0]);
+      if (!client) return { ok: false, message: "Google client JSON was not found." };
+      return authorizeGoogleDrive(client);
+    });
+  });
   registerTrustedHandler("setup:cancel-connect", () => {
     googleDriveAuthCancelled = true;
     if (googleDriveAuthProc) {

@@ -31,7 +31,7 @@ function validateCatalog(value) {
     ids.add(profile.id);
     names.add(name.trim().toLowerCase());
   }
-  if (!ids.has(LEGACY_PROFILE_ID) || !ids.has(value.activeId)) {
+  if (!ids.has(value.activeId)) {
     throw new Error("Drive profile catalog has no valid active profile. Existing data was not changed.");
   }
   return value;
@@ -91,6 +91,7 @@ function addProfile(stateRoot, catalog, name) {
   return writeCatalog(stateRoot, {
     ...catalog,
     activeId: id,
+    previousActiveId: catalog.activeId,
     profiles: [...catalog.profiles, { id, name: nextName }],
   });
 }
@@ -98,7 +99,22 @@ function addProfile(stateRoot, catalog, name) {
 function selectProfile(stateRoot, catalog, id) {
   if (!catalog.profiles.some((profile) => profile.id === id)) throw new Error("Drive profile not found.");
   if (catalog.activeId === id) return catalog;
-  return writeCatalog(stateRoot, { ...catalog, activeId: id });
+  return writeCatalog(stateRoot, { ...catalog, activeId: id, previousActiveId: catalog.activeId });
+}
+
+function removeProfile(stateRoot, catalog, id, preferredId) {
+  if (!catalog.profiles.some((profile) => profile.id === id)) throw new Error("Drive profile not found.");
+  const profiles = catalog.profiles.filter((profile) => profile.id !== id);
+  if (!profiles.length) {
+    const replacement = { id: crypto.randomUUID(), name: "Drive 1" };
+    fs.mkdirSync(profileDirectory(stateRoot, replacement.id), { recursive: true });
+    return writeCatalog(stateRoot, {
+      ...catalog, profiles: [replacement], activeId: replacement.id, previousActiveId: "", onboardingComplete: false,
+    });
+  }
+  const activeId = [preferredId, catalog.activeId, catalog.previousActiveId]
+    .find((candidate) => profiles.some((profile) => profile.id === candidate)) || profiles[profiles.length - 1].id;
+  return writeCatalog(stateRoot, { ...catalog, profiles, activeId, previousActiveId: "" });
 }
 
 function renameProfile(stateRoot, catalog, id, name) {
@@ -136,6 +152,7 @@ module.exports = {
   loadCatalog,
   addProfile,
   selectProfile,
+  removeProfile,
   renameProfile,
   finishOnboarding,
   profileForUsbPayload,

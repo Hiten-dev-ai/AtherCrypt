@@ -37,6 +37,11 @@ test("Drive quota failures have a distinct diagnostic category", () => {
   assert.equal(failureCode({ stderr: 'HTTP 429' }), "rate-limit");
 });
 
+test("OAuth support reports sign-in failures and timeouts without credential text", () => {
+  assert.equal(failureCode({ message: "Google Drive sign-in failed. Existing connection was kept." }), "authorization");
+  assert.equal(failureCode({ message: "Google Drive sign-in timed out. Existing connection was kept." }), "timeout");
+});
+
 test("operation failure reports a reference id and category without the error text", (t) => {
   const diagnostics = logger(t);
   const finish = diagnostics.start("rapsheet:unlock");

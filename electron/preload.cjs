@@ -5,6 +5,12 @@ const initialSetupComplete = initialSetupArg ? initialSetupArg.split("=").pop() 
 
 contextBridge.exposeInMainWorld("rapsheet", {
   initialSetupComplete,
+  googleOAuth: {
+    getStatus: () => ipcRenderer.invoke("google-oauth:get-status"),
+    reconnect: () => ipcRenderer.invoke("google-oauth:reconnect"),
+    usePublisher: () => ipcRenderer.invoke("google-oauth:use-publisher"),
+    importClient: () => ipcRenderer.invoke("google-oauth:import-client"),
+  },
   diagnostics: {
     export: () => ipcRenderer.invoke("diagnostics:export"),
     reportRendererEvent: (code) => ipcRenderer.invoke("diagnostics:renderer-event", code),

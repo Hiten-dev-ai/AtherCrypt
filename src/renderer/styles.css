@@ -1227,6 +1227,49 @@ select:focus-visible {
   grid-template-rows: 30px minmax(0, 1fr) 22px;
 }
 
+.google-panel {
+  grid-template-rows: 30px minmax(0, 1fr) 48px;
+}
+
+.google-connection-status {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #eaffcf;
+  font-size: 12px;
+}
+
+.google-connection-status strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.google-connection-status span {
+  flex-shrink: 0;
+  color: #9be13d;
+  font-size: 10px;
+}
+
+.google-advanced summary {
+  color: #9be13d;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.google-message {
+  height: 48px;
+}
+
+.google-message em {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-height: 14px;
+}
+
 .settings-body {
   min-height: 0;
   display: grid;
@@ -1244,6 +1287,10 @@ select:focus-visible {
 .settings-field {
   display: grid;
   gap: 4px;
+}
+
+.settings-action-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .settings-field label {

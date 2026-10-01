@@ -9,6 +9,7 @@ const {
   loadCatalog,
   addProfile,
   selectProfile,
+  removeProfile,
   renameProfile,
   profileForUsbPayload,
 } = require("../electron/profiles.cjs");
@@ -71,4 +72,38 @@ test("invalid catalog and profile ids fail without replacing data", (t) => {
   assert.throws(() => loadCatalog(root), /unreadable/);
   assert.equal(fs.readFileSync(target, "utf8"), "not-json");
   assert.equal(catalog.activeId, LEGACY_PROFILE_ID);
+});
+
+test("removing the active second Drive selects the previous Drive and stops USB routing to the removed entry", (t) => {
+  const root = withState(t);
+  const catalog = addProfile(root, loadCatalog(root), "Drive 2");
+  const id = catalog.activeId;
+  const next = removeProfile(root, catalog, id);
+  assert.equal(next.activeId, LEGACY_PROFILE_ID);
+  assert.equal(next.profiles.length, 1);
+  assert.equal(profileForUsbPayload(next, { profileId: id }), null);
+  assert.deepEqual(loadCatalog(root), next);
+});
+
+test("removing an inactive legacy Drive does not switch the current Drive", (t) => {
+  const root = withState(t);
+  const catalog = addProfile(root, loadCatalog(root), "Drive 2");
+  const next = removeProfile(root, catalog, LEGACY_PROFILE_ID);
+  assert.equal(next.activeId, catalog.activeId);
+  assert.equal(next.profiles.length, 1);
+  assert.deepEqual(loadCatalog(root), next);
+});
+
+test("removing the last Drive creates isolated first-run state without deleting the old vault", (t) => {
+  const root = withState(t);
+  fs.writeFileSync(path.join(root, "device.json"), "preserved-metadata");
+  const catalog = loadCatalog(root);
+  const next = removeProfile(root, catalog, catalog.activeId);
+  assert.notEqual(next.activeId, catalog.activeId);
+  assert.equal(next.onboardingComplete, false);
+  assert.equal(next.profiles[0].name, "Drive 1");
+  assert.equal(fs.readFileSync(path.join(root, "device.json"), "utf8"), "preserved-metadata");
+  assert.deepEqual(fs.readdirSync(profileDirectory(root, next.activeId)), []);
+  assert.throws(() => removeProfile(root, next, catalog.activeId), /not found/);
+  assert.deepEqual(loadCatalog(root), next);
 });
