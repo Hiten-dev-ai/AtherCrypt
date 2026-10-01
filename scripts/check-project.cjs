@@ -16,8 +16,11 @@ const requirePattern = (source, pattern, description) => {
 
 const packageJson = JSON.parse(read("package.json"));
 const mainSource = read("electron/main.cjs");
+const mountOptionsSource = read("electron/mount-options.cjs");
 const driveLayoutSource = read("electron/drive-layout.cjs");
 const installerSource = read("scripts/installer.nsh");
+const rendererSource = read("src/renderer/main.jsx");
+const htmlSource = read("index.html");
 
 if (packageJson.main !== "electron/main.cjs") failures.push("package.json must use electron/main.cjs as its only entry point.");
 if (packageJson.build?.productName !== "AtherCrypt") failures.push("Windows product name must be AtherCrypt.");
@@ -26,8 +29,12 @@ if (fs.existsSync(path.join(root, "main.cjs"))) failures.push("Duplicate root ma
 
 requireSource(driveLayoutSource, 'const ROOT_FOLDER = "AtherCrypt";', "canonical AtherCrypt Drive folder");
 requireSource(driveLayoutSource, 'const LEGACY_ROOT_FOLDER = "Rapsheet";', "legacy Drive folder compatibility");
-requirePattern(mainSource, /"--vfs-cache-mode",\s*"full"/, "full VFS cache mode");
-if (mainSource.includes('"--network-mode"')) failures.push("The fixed-drive mount must not use --network-mode.");
+requirePattern(mountOptionsSource, /"--vfs-cache-mode",\s*"full"/, "full VFS cache mode");
+requireSource(mainSource, "...vfsMountArgs(mode)", "shared mode-specific VFS options");
+requireSource(htmlSource, '<link rel="stylesheet" href="/src/renderer/styles.css"', "CSP-safe external development stylesheet");
+if (/style=\{/.test(rendererSource)) failures.push("Use native progress values, not inline styles blocked by the CSP.");
+requireSource(rendererSource, '<progress className="time-track"', "CSP-safe session timer progress");
+if ((mainSource + mountOptionsSource).includes('"--network-mode"')) failures.push("The fixed-drive mount must not use --network-mode.");
 if (mainSource.includes("InterfaceType -eq 'USB'")) {
   failures.push("USB interface disks must not bypass Windows removable-drive classification.");
 }
@@ -43,6 +50,11 @@ for (const required of [
   "electron/profiles.cjs",
   "electron/remote-metadata.cjs",
   "electron/drive-layout.cjs",
+  "electron/diagnostics.cjs",
+  "electron/mount-options.cjs",
+  "electron/vfs-cache.cjs",
+  "tests/diagnostics.test.cjs",
+  "tests/main-workflow.test.cjs",
   "tests/drive-layout.test.cjs",
   "tests/profiles.test.cjs",
   "tests/remote-metadata.test.cjs",

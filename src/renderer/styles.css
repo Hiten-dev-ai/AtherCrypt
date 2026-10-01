@@ -76,6 +76,8 @@ textarea {
 
 .rapsheet {
   position: relative;
+  display: grid;
+  grid-template-rows: 64px minmax(0, 1fr);
   width: min(560px, 100vw);
   height: 100%;
   min-height: 0;
@@ -198,7 +200,7 @@ h1 {
 
 .rapsheet-grid {
   position: relative;
-  height: calc(100% - 76px);
+  height: 100%;
   min-height: 0;
   padding: 12px;
 }
@@ -253,7 +255,7 @@ h1 {
 .drive-manager-row {
   min-height: 46px;
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) 27px 70px;
+  grid-template-columns: 20px minmax(0, 1fr) 27px 27px 70px;
   align-items: center;
   gap: 7px;
   padding: 3px 5px;
@@ -315,6 +317,30 @@ h1 {
   cursor: pointer;
   font-size: 10px;
   font-weight: 950;
+}
+
+.disconnect-confirm {
+  min-height: 0;
+  display: grid;
+  align-content: center;
+  gap: 8px;
+  color: #eaffcf;
+}
+
+.disconnect-confirm strong {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.disconnect-confirm p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.drive-choice-actions .danger {
+  color: #fff0ee;
+  background: #962d26;
+  border-color: #ff8070;
 }
 
 .drive-manager-add {
@@ -395,7 +421,15 @@ h1 {
 }
 
 .compact-access-panel .access-form {
+  height: 100%;
+  grid-template-rows: 64px 30px minmax(0, 1fr) 52px;
   gap: 8px;
+}
+
+.access-status {
+  min-height: 0;
+  display: flex;
+  align-items: center;
 }
 
 .access-form label {
@@ -416,7 +450,7 @@ h1 {
 }
 
 .compact-access-panel .key-field {
-  height: 50px;
+  height: 64px;
 }
 
 .key-field input {
@@ -469,8 +503,8 @@ h1 {
 }
 
 .access-form .primary-unlock {
-  width: 218px;
-  height: 44px;
+  width: 100%;
+  height: 52px;
   font-size: 13px;
 }
 
@@ -504,16 +538,15 @@ h1 {
 
 .key-manager-panel {
   position: absolute;
-  inset: 4px;
+  inset: 12px;
   z-index: 5;
   min-height: 0;
   display: grid;
-  grid-template-rows: 30px minmax(0, 1fr) 28px;
-  gap: 7px;
+  grid-template-rows: 30px 32px minmax(0, 1fr) 22px;
+  gap: 6px;
   padding: 10px;
   overflow: hidden;
   background: #020402;
-  box-shadow: 0 0 28px rgba(0, 0, 0, 0.72);
 }
 
 .key-manager-head {
@@ -530,6 +563,41 @@ h1 {
 .key-manager-head strong {
   grid-column: 2;
   text-align: center;
+}
+
+.key-count {
+  margin-left: 8px;
+  color: #9be13d;
+}
+
+.key-manager-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.key-manager-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #9be13d;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font-size: 11px;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.key-manager-tabs button[aria-selected="true"] {
+  color: #eaffcf;
+  border-bottom-color: #9be13d;
+}
+
+.key-manager-content {
+  min-height: 0;
+  overflow: hidden;
 }
 
 .key-manager-head button,
@@ -598,7 +666,7 @@ h1 {
 
 .key-manager-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 7px;
 }
 
@@ -614,6 +682,7 @@ h1 {
 }
 
 .key-list {
+  height: 100%;
   min-height: 0;
   display: grid;
   align-content: start;
@@ -623,12 +692,12 @@ h1 {
 }
 
 .key-row {
-  min-height: 44px;
+  min-height: 30px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 36px;
   align-items: center;
   gap: 7px;
-  padding: 6px 7px;
+  padding: 2px 7px;
   background: rgba(155, 225, 61, 0.045);
 }
 
@@ -662,7 +731,7 @@ h1 {
 
 .key-row button {
   width: 36px;
-  height: 32px;
+  height: 28px;
 }
 
 .key-empty {
@@ -675,12 +744,12 @@ h1 {
 }
 
 .key-manager-message {
-  height: 28px;
+  height: 22px;
   display: grid;
   align-items: center;
-  padding: 6px 7px;
+  padding: 2px 0;
   overflow: hidden;
-  background: rgba(155, 225, 61, 0.045);
+  background: transparent;
 }
 
 .key-manager-message em {
@@ -934,6 +1003,7 @@ h1 {
 }
 
 .time-track {
+  appearance: none;
   width: min(360px, 100%);
   height: 10px;
   padding: 2px;
@@ -941,9 +1011,11 @@ h1 {
   background: rgba(155, 225, 61, 0.1);
 }
 
-.time-track i {
-  display: block;
-  height: 100%;
+.time-track::-webkit-progress-bar {
+  background: transparent;
+}
+
+.time-track::-webkit-progress-value {
   background: #9be13d;
   box-shadow: 0 0 14px rgba(155, 225, 61, 0.65);
   transition: width 360ms linear;
@@ -1006,6 +1078,9 @@ h1 {
 }
 
 .progress-line {
+  appearance: none;
+  border: 0;
+  width: calc(100% - 32px);
   position: absolute;
   left: 16px;
   right: 16px;
@@ -1015,23 +1090,18 @@ h1 {
   background: rgba(155, 225, 61, 0.15);
 }
 
-.progress-line span {
-  display: block;
-  width: 36%;
-  height: 100%;
+.progress-line::-webkit-progress-bar {
+  background: transparent;
+}
+
+.progress-line::-webkit-progress-value {
   background: #9be13d;
-}
-
-.process-panel.active .progress-line span {
-  animation: none;
-}
-
-.process-panel.active .progress-line.determinate span {
-  animation: none;
   transition: width 240ms ease-out;
 }
 
 .toggle-row {
+  position: relative;
+  max-width: 100%;
   width: max-content;
   display: inline-flex;
   align-items: center;
@@ -1043,8 +1113,13 @@ h1 {
 
 .toggle-row input {
   position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   opacity: 0;
-  pointer-events: none;
+  z-index: 1;
+  cursor: inherit;
 }
 
 .toggle-row strong {
@@ -1052,6 +1127,32 @@ h1 {
   font-size: 11px;
   font-weight: 950;
   text-transform: uppercase;
+}
+
+.toggle-slider {
+  flex: 0 0 auto;
+  pointer-events: none;
+}
+
+.toggle-row input:focus-visible + .toggle-slider,
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid #eaffcf;
+  outline-offset: 2px;
+}
+
+.key-field:has(input:focus-visible) {
+  border-color: #eaffcf;
+}
+
+.toggle-row:has(input:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.window-controls button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .toggle-slider {
@@ -1123,18 +1224,15 @@ h1 {
 
 /* Settings panel */
 .settings-panel {
-  grid-template-rows: auto 1fr auto;
-  inset: 0;
-  box-shadow: none;
-  padding: 10px 14px;
+  grid-template-rows: 30px minmax(0, 1fr) 22px;
 }
 
 .settings-body {
   min-height: 0;
   display: grid;
   align-content: start;
-  gap: 10px;
-  overflow: hidden;
+  gap: 7px;
+  overflow-y: auto;
   scrollbar-width: none;
   padding: 2px 0;
 }
@@ -1148,17 +1246,30 @@ h1 {
   gap: 4px;
 }
 
-.settings-field strong {
+.settings-field label {
   color: #eaffcf;
   font-size: 11px;
   font-weight: 950;
   text-transform: uppercase;
-  letter-spacing: 0.4px;
+  letter-spacing: 0;
+}
+
+.time-limit-field {
+  grid-template-columns: minmax(0, 1fr) 160px;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-value {
+  margin-left: auto;
+  color: #eaffcf;
+  font-size: 10px;
+  font-weight: 850;
 }
 
 .settings-field-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 76px;
+  grid-template-columns: minmax(0, 1fr) 36px;
   gap: 6px;
 }
 
@@ -1187,16 +1298,6 @@ h1 {
   font-size: 11px;
   font-weight: 950;
   cursor: pointer;
-}
-
-.settings-field button.disconnect-btn {
-  width: 100%;
-}
-
-.settings-field button.danger {
-  color: #ff6b57;
-  background: rgba(255, 107, 87, 0.1);
-  border-color: rgba(255, 107, 87, 0.55);
 }
 
 .settings-field button:disabled {

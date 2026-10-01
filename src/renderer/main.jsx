@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Cloud,
-  ArrowLeft,
+  Download,
   Check,
   FolderOpen,
   HardDrive,
@@ -18,19 +18,20 @@ import {
   ShieldCheck,
   Trash2,
   Usb,
+  Unplug,
   X,
 } from "lucide-react";
-import "./styles.css";
-
 const rapsheetApi =
   window.rapsheet ??
   {
     initialSetupComplete: true,
+    diagnostics: { export: async () => ({ ok: false, message: "Diagnostics require the desktop app." }), reportRendererEvent: async () => undefined },
     profiles: {
       list: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
       create: async (name) => ({ ok: false, message: `Cannot connect ${name} in browser preview.` }),
       select: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
       rename: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
+      disconnect: async () => ({ ok: false, message: "Disconnect requires the desktop app." }),
       finishOnboarding: async () => ({ ok: true, activeId: "legacy", onboardingComplete: true, profiles: [{ id: "legacy", name: "Drive 1", ready: true, pendingSync: false }] }),
       onChanged: () => () => undefined,
     },
@@ -52,6 +53,10 @@ const rapsheetApi =
       manualLockOnly: false,
       sessionEndsAt: 0,
     }),
+    getSessionDuration: async () => 60,
+    setSessionDuration: async (durationMin) => ({ ok: true, durationMin }),
+    getStorageMode: async () => ({ ok: true, storageMode: "cloud-vfs" }),
+    setStorageMode: async (storageMode) => ({ ok: true, storageMode }),
     unlock: async (key, options = {}) =>
       key.trim().length >= 8
         ? {
@@ -124,6 +129,24 @@ const rapsheetApi =
     closeWindow: async () => undefined,
     resizeWindow: async () => undefined,
   };
+
+function reportRendererFailure(code) {
+  void rapsheetApi.diagnostics?.reportRendererEvent(code).catch(() => {});
+}
+
+window.addEventListener("error", () => reportRendererFailure("renderer-error"));
+window.addEventListener("unhandledrejection", () => reportRendererFailure("renderer-rejection"));
+document.addEventListener("securitypolicyviolation", (event) => {
+  const directive = event.effectiveDirective || "";
+  if (directive.startsWith("style-src")) reportRendererFailure("csp-style");
+  else if (directive.startsWith("script-src")) reportRendererFailure("csp-script");
+  else if (directive === "connect-src") reportRendererFailure("csp-connect");
+});
+
+function errorMessage(response, fallback) {
+  const message = response?.message || fallback;
+  return response?.diagnosticId ? `${message} [${response.diagnosticId}]` : message;
+}
 
 const unlockSteps = [
   ["VERIFYING ATHERCRYPT KEY", "CHECKING LOCAL DEVICE TOKEN"],
@@ -224,7 +247,8 @@ function App() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState("");
   const [timeLimitMin, setTimeLimitMin] = useState(60);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState("");
+  const [storageMode, setStorageMode] = useState("local-copy");
   const [sessionTotal, setSessionTotal] = useState(SESSION_SECONDS * 1000);
   const [syncing, setSyncing] = useState(false);
   const [profilesStatus, setProfilesStatus] = useState({ activeId: "legacy", onboardingComplete: true, profiles: [] });
@@ -252,8 +276,9 @@ function App() {
   }
 
   async function openDriveManager() {
-    if (busy || flushing) return;
+    if (busy || flushing || setupBusy || startupPending || keyManagerBusy) return;
     setDriveManagerMessage("");
+    setConfirmDisconnect("");
     setSettingsOpen(false);
     setKeyManagerOpen(false);
     setDriveManagerOpen(true);
@@ -315,21 +340,30 @@ function App() {
 
   useEffect(() => {
     (async () => {
-      await refreshProfiles();
-      await restoreMountedSession();
-      const status = await refreshSetupStatus();
-      if (status?.setupComplete) refreshUsbKeyStatus();
-      setReady(true);
+      try {
+        await refreshProfiles();
+        await restoreMountedSession();
+        const status = await refreshSetupStatus();
+        if (status?.setupComplete) void refreshUsbKeyStatus();
+      } catch {
+        reportRendererFailure("renderer-rejection");
+        setResult({ kind: "error", message: "Could not load app state. Reopen AtherCrypt or export diagnostics." });
+      } finally {
+        setReady(true);
+        reportRendererFailure("renderer-ready");
+      }
     })();
   }, []);
 
   useEffect(() => {
     const removeProfileChanged = rapsheetApi.profiles.onChanged((payload) => {
+      const profileChanged = payload.activeId !== activeProfileIdRef.current;
+      setProfilesStatus(payload);
+      if (!profileChanged) return;
       activeProfileIdRef.current = payload.activeId;
       const switchingDuringUnlock = unlockInFlightRef.current;
       setupPreparationRef.current = false;
       if (!switchingDuringUnlock) setReady(false);
-      setProfilesStatus(payload);
       setDriveManagerOpen(false);
       setSettingsOpen(false);
       setKeyManagerOpen(false);
@@ -452,6 +486,7 @@ function App() {
     try {
       const status = await rapsheetApi.setup.getStatus(localOnly ? { localOnly: true } : undefined);
       setSetupStatus(status);
+      if (status.storageMode) setStorageMode(status.storageMode);
       return status;
     } catch (error) {
       setResult({
@@ -622,15 +657,15 @@ function App() {
       setProcessText(usingUsbUnlock ? ["USB KEY VERIFIED", "RESTORING ENCRYPTED DRIVE"] : unlockSteps[1]);
       setProcessProgress(42);
       await delay(40);
-      setProcessText(usingUsbUnlock ? ["MOUNTING ATHERCRYPT", "STARTING FIXED DRIVE"] : unlockSteps[2]);
+      setProcessText(storageMode === "cloud-vfs" ? ["MOUNTING ATHERCRYPT", "CONNECTING CLOUD VFS"] : unlockSteps[2]);
       setProcessProgress(62);
       const response = await rapsheetApi.unlock(key, { manualLockOnly });
 
       if (!response.ok) {
         if (response.locked) {
-          applyLockedState(response.message, { kind: "error" });
+          applyLockedState(errorMessage(response, "Could not unlock this Drive."), { kind: "error" });
         } else {
-          setResult({ kind: "error", message: response.message });
+          setResult({ kind: "error", message: errorMessage(response, "Could not unlock this Drive.") });
         }
         return;
       }
@@ -652,7 +687,14 @@ function App() {
       sessionActiveRef.current = true;
       setSessionActive(true);
       setSyncing(false);
+      setKey("");
       await delay(80);
+    } catch {
+      reportRendererFailure("renderer-rejection");
+      unlockInFlightRef.current = false;
+      if (!(await restoreMountedSession())) {
+        setResult({ kind: "error", message: "Unlock did not complete. Retry or export diagnostics." });
+      }
     } finally {
       unlockInFlightRef.current = false;
       setBusy(false);
@@ -711,7 +753,7 @@ function App() {
     setSetupFallbackCommand("");
     try {
       const response = await action();
-      setSetupMessage(response.message ?? (response.ok ? "Done." : "Setup step failed."));
+      setSetupMessage(errorMessage(response, response.ok ? "Done." : "Setup step failed."));
       setSetupFallbackCommand(response.fallbackCommand ?? "");
       if (response.ok) await refreshSetupStatus(true);
       return response;
@@ -768,16 +810,18 @@ function App() {
   }
 
   async function toggleStartup(enabled) {
+    if (startupPending) return;
     const previous = Boolean(setupStatus.startupInstalled);
+    const showMessage = settingsOpen ? setSettingsMessage : setSetupMessage;
     setSetupStatus((current) => ({ ...current, startupInstalled: enabled }));
     setStartupPending(true);
     try {
       const response = await rapsheetApi.setup.setStartupEnabled(enabled);
       if (!response.ok) setSetupStatus((current) => ({ ...current, startupInstalled: previous }));
-      setSetupMessage(response.message ?? (response.ok ? "Startup updated." : "Could not update Startup."));
+      showMessage(response.message ?? (response.ok ? "Startup updated." : "Could not update Startup."));
     } catch (error) {
       setSetupStatus((current) => ({ ...current, startupInstalled: previous }));
-      setSetupMessage(error instanceof Error ? error.message : "Could not update Startup.");
+      showMessage(error instanceof Error ? error.message : "Could not update Startup.");
     } finally {
       setStartupPending(false);
     }
@@ -891,7 +935,7 @@ function App() {
   const showDriveChoice = !setupIncomplete && !profilesStatus.onboardingComplete;
   const modeClass = driveManagerOpen ? "manager-mode" : setupIncomplete || showDriveChoice ? "setup-mode" : busy || flushing || mountTransition ? "processing-mode" : sessionActive ? "session-mode" : "locked-mode";
   const activeProfileName = profilesStatus.profiles.find((profile) => profile.id === profilesStatus.activeId)?.name || "Drive 1";
-  const canChangeDrive = !sessionActive && !syncing && !busy && !flushing;
+  const canChangeDrive = !sessionActive && !syncing && !busy && !flushing && !setupBusy && !startupPending;
   const idleIsError = result?.kind === "error";
   const setupMessageIsError = Boolean(setupMessage && !setupBusy && /could not|denied|failed|invalid|not found|error/i.test(setupMessage));
   const keyManagerMessageIsError = /could not|denied|failed|invalid|not|remove one|supports/i.test(keyManagerMessage);
@@ -955,6 +999,8 @@ function App() {
   }, []);
 
   function openKeyManager(view = "add") {
+    if (!sessionActive || busy || flushing || startupPending) return;
+    setSettingsOpen(false);
     setKeyManagerOpen(true);
     setKeyManagerView(view);
     setKeyManagerMessage("");
@@ -968,21 +1014,23 @@ function App() {
   }
 
   async function openSettings() {
+    if (busy || flushing || setupBusy || keyManagerBusy || driveManagerBusy) return;
     setDriveManagerOpen(false);
+    setKeyManagerOpen(false);
     setSettingsOpen(true);
     setSettingsMessage("");
-    setConfirmDisconnect(false);
     try {
       const duration = await rapsheetApi.getSessionDuration();
       setTimeLimitMin(Number(duration) || 60);
       await refreshSetupStatus(true);
+      const mode = await rapsheetApi.getStorageMode();
+      if (mode.ok) setStorageMode(mode.storageMode);
     } catch {}
   }
 
   function closeSettings() {
     setSettingsOpen(false);
     setSettingsMessage("");
-    setConfirmDisconnect(false);
   }
 
   async function saveTimeLimit() {
@@ -1002,28 +1050,57 @@ function App() {
     }
   }
 
-  async function disconnectAccount() {
-    if (!confirmDisconnect) {
-      setConfirmDisconnect(true);
-      setSettingsMessage("Click again to reset this Drive's local setup. Other Drives stay intact.");
-      return;
-    }
+  async function exportDiagnostics() {
     setSettingsBusy(true);
-    setSettingsMessage("Resetting this Drive's local setup...");
     try {
-      const response = await rapsheetApi.setup.resetAccount();
+      const response = await rapsheetApi.diagnostics.export();
+      if (!response.cancelled) setSettingsMessage(response.message || "Could not export diagnostics.");
+    } catch {
+      setSettingsMessage("Could not export diagnostics. Reopen the app and retry.");
+    } finally {
       setSettingsBusy(false);
-      setSettingsOpen(false);
-      setKeyManagerOpen(false);
-      setSessionActive(false);
-      setManualLockOnly(false);
-      setMountInfo(null);
-      setKey("");
-      setResult(response?.ok ? null : { kind: "error", message: response?.message || "Could not reset this Drive." });
+    }
+  }
+
+  async function changeStorageMode(cloud) {
+    if (settingsBusy || !canChangeDrive) return;
+    setSettingsBusy(true);
+    try {
+      const response = await rapsheetApi.setStorageMode(cloud ? "cloud-vfs" : "local-copy");
+      if (response.ok) {
+        setStorageMode(response.storageMode);
+        setSettingsMessage(cloud ? "Cloud VFS selected." : "Local copy selected.");
+      } else setSettingsMessage(errorMessage(response, "Could not change storage mode."));
+    } catch {
+      setSettingsMessage("Could not change storage mode.");
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function disconnectAccount(id) {
+    if (driveManagerBusy || !canChangeDrive) return;
+    setDriveManagerBusy(true);
+    setDriveManagerMessage("Disconnecting account...");
+    try {
+      const response = await rapsheetApi.profiles.disconnect(id);
+      if (!response.ok) {
+        setDriveManagerMessage(errorMessage(response, "Could not disconnect account."));
+        return;
+      }
+      setReady(false);
+      setProfilesStatus(response);
+      activeProfileIdRef.current = response.activeId;
+      applyLockedState("", { refreshUsb: false });
       await refreshSetupStatus(true);
+      setUsbStatus(EMPTY_USB_STATUS);
+      setSetupMessage("");
+      setConfirmDisconnect("");
     } catch (error) {
-      setSettingsBusy(false);
-      setSettingsMessage(error instanceof Error ? error.message : "Could not reset this Drive.");
+      setDriveManagerMessage(error instanceof Error ? error.message : "Could not disconnect account.");
+    } finally {
+      setReady(true);
+      setDriveManagerBusy(false);
     }
   }
 
@@ -1034,7 +1111,7 @@ function App() {
       <div className="key-manager-panel settings-panel" role="dialog" aria-label="AtherCrypt settings">
         <div className="key-manager-head">
           <strong>SETTINGS</strong>
-          <button type="button" aria-label="Close settings" onClick={closeSettings}>
+          <button type="button" aria-label="Close settings" title="Close settings" disabled={settingsBusy || startupPending} onClick={closeSettings}>
             <X size={14} />
           </button>
         </div>
@@ -1051,10 +1128,18 @@ function App() {
             <strong>Start with Windows</strong>
           </label>
 
-          <div className="settings-field">
-            <strong>Session time limit (5-180 min)</strong>
+          <label className="toggle-row storage-toggle" title={canChangeDrive ? "On: Cloud VFS. Off: local copy." : "Lock the Drive and finish sync before changing mode."}>
+            <input type="checkbox" checked={storageMode === "cloud-vfs"} onChange={(event) => changeStorageMode(event.target.checked)} disabled={settingsBusy || !canChangeDrive} />
+            <span className="toggle-slider" />
+            <strong>Cloud VFS</strong>
+            <span className="setting-value">{storageMode === "cloud-vfs" ? "ON" : "LOCAL COPY"}</span>
+          </label>
+
+          <div className="settings-field time-limit-field">
+            <label htmlFor="session-limit">Auto-lock (minutes)</label>
             <div className="settings-field-row">
               <input
+                id="session-limit"
                 type="number"
                 min={5}
                 max={180}
@@ -1062,30 +1147,20 @@ function App() {
                 onChange={(event) => setTimeLimitMin(event.target.value)}
                 disabled={settingsBusy}
               />
-              <button type="button" disabled={settingsBusy} onClick={saveTimeLimit}>
-                SAVE
+              <button type="button" aria-label="Save auto-lock time" title="Save auto-lock time" disabled={settingsBusy || startupPending} onClick={saveTimeLimit}>
+                <Check size={17} />
               </button>
             </div>
           </div>
 
           <div className="settings-field">
-            <strong>Google Drive Account</strong>
-            <button
-              type="button"
-              className={`disconnect-btn ${confirmDisconnect ? "danger" : ""}`}
-              disabled={settingsBusy}
-              onClick={disconnectAccount}
-            >
-              {confirmDisconnect ? "CONFIRM DISCONNECT & RESET" : "DISCONNECT ACCOUNT"}
+            <button type="button" disabled={settingsBusy || startupPending} onClick={exportDiagnostics}>
+              <Download size={15} /> EXPORT DIAGNOSTICS
             </button>
           </div>
         </div>
 
-        {settingsMessage ? (
-          <div className="key-manager-message">
-            <em>{settingsMessage}</em>
-          </div>
-        ) : null}
+        <div className="key-manager-message" role="status"><em title={settingsMessage}>{settingsMessage}</em></div>
       </div>
     );
   }
@@ -1095,11 +1170,20 @@ function App() {
       <section className="access-panel drive-manager-page" aria-label="Drive manager">
         <div className="drive-manager-header">
           <strong>DRIVE MANAGER</strong>
-          <button type="button" aria-label="Close Drive manager" onClick={() => setDriveManagerOpen(false)}>
+          <button type="button" aria-label="Close Drive manager" title="Close Drive manager" disabled={driveManagerBusy} onClick={() => setDriveManagerOpen(false)}>
             <X size={16} />
           </button>
         </div>
-        <div className="drive-manager-list">
+        {confirmDisconnect ? (
+          <div className="disconnect-confirm">
+            <strong>Disconnect {profilesStatus.profiles.find((profile) => profile.id === confirmDisconnect)?.name}?</strong>
+            <p>Google Drive files stay intact.</p>
+            <div className="drive-choice-actions">
+              <button type="button" disabled={driveManagerBusy} onClick={() => setConfirmDisconnect("")}>CANCEL</button>
+              <button type="button" className="danger" disabled={driveManagerBusy || !canChangeDrive} onClick={() => disconnectAccount(confirmDisconnect)}><Unplug size={16} /> DISCONNECT</button>
+            </div>
+          </div>
+        ) : <div className="drive-manager-list">
           {profilesStatus.profiles.map((profile) => (
             <div className={`drive-manager-row ${profile.id === profilesStatus.activeId ? "selected" : ""}`} key={profile.id}>
               <HardDrive size={17} />
@@ -1119,6 +1203,7 @@ function App() {
                 type="button"
                 className="drive-row-icon"
                 aria-label={editingDriveId === profile.id ? "Save Drive name" : `Rename ${profile.name}`}
+                title={editingDriveId === profile.id ? "Save Drive name" : `Rename ${profile.name}`}
                 disabled={driveManagerBusy}
                 onClick={() => {
                   if (editingDriveId === profile.id) void saveDriveName(profile.id);
@@ -1126,6 +1211,9 @@ function App() {
                 }}
               >
                 {editingDriveId === profile.id ? <Check size={16} /> : <Pencil size={16} />}
+              </button>
+              <button type="button" className="drive-row-icon" aria-label={`Disconnect ${profile.name}`} title={`Disconnect ${profile.name}`} disabled={driveManagerBusy || !canChangeDrive || profile.pendingSync} onClick={() => { setConfirmDisconnect(profile.id); setDriveManagerMessage(""); }}>
+                <X size={16} />
               </button>
               <button
                 type="button"
@@ -1137,7 +1225,7 @@ function App() {
               </button>
             </div>
           ))}
-        </div>
+        </div>}
         <form className="drive-manager-add" onSubmit={(event) => { event.preventDefault(); void createDrive(newDriveName); }}>
           <input
             aria-label="New Drive name"
@@ -1145,13 +1233,13 @@ function App() {
             value={newDriveName}
             maxLength={40}
             onChange={(event) => setNewDriveName(event.target.value)}
-            disabled={driveManagerBusy || !canChangeDrive}
+            disabled={driveManagerBusy || !canChangeDrive || Boolean(confirmDisconnect)}
           />
-          <button type="submit" disabled={driveManagerBusy || !canChangeDrive}>
+          <button type="submit" disabled={driveManagerBusy || !canChangeDrive || Boolean(confirmDisconnect)}>
             <Plus size={16} /> ADD DRIVE
           </button>
         </form>
-        <div className="drive-manager-message" role="status">{driveManagerMessage}</div>
+        <div className="drive-manager-message" title={driveManagerMessage} role="status">{driveManagerMessage}</div>
       </section>
     );
   }
@@ -1166,21 +1254,22 @@ function App() {
     return (
       <div className="key-manager-panel" role="dialog" aria-label="AtherCrypt key manager">
         <div className="key-manager-head">
-          {keyManagerView === "keys" ? (
-            <button type="button" aria-label="Back to add key" onClick={() => setKeyManagerView("add")}>
-              <ArrowLeft size={14} />
-            </button>
-          ) : null}
-          <strong>{keyManagerView === "keys" ? "EXISTING KEYS" : `KEY MANAGER ${keyCount}/${maxKeys}`}</strong>
-          <button type="button" aria-label="Close key manager" onClick={closeKeyManager}>
+          <strong>KEY MANAGER <span className="key-count">{keyCount}/{maxKeys}</span></strong>
+          <button type="button" aria-label="Close key manager" title="Close key manager" disabled={keyManagerBusy} onClick={closeKeyManager}>
             <X size={14} />
           </button>
         </div>
+        <div className="key-manager-tabs" role="tablist" aria-label="USB keys">
+          <button type="button" role="tab" aria-selected={keyManagerView === "add"} aria-controls="key-manager-content" disabled={keyManagerBusy} onClick={() => setKeyManagerView("add")}><Usb size={15} /> ADD USB</button>
+          <button type="button" role="tab" aria-selected={keyManagerView === "keys"} aria-controls="key-manager-content" disabled={keyManagerBusy} onClick={() => setKeyManagerView("keys")}><List size={15} /> REGISTERED</button>
+        </div>
 
+        <div id="key-manager-content" role="tabpanel" aria-label={keyManagerView === "add" ? "Add USB key" : "Registered USB keys"} className="key-manager-content">
         {keyManagerView === "add" ? (
           <div className="key-manager-body">
             <div className="key-manager-add">
               <select
+                aria-label="Removable drive for USB key"
                 value={selectedKeyDrive}
                 onChange={(event) => setSelectedKeyDrive(event.target.value)}
                 disabled={keyManagerBusy}
@@ -1196,6 +1285,7 @@ function App() {
                 type="button"
                 disabled={keyManagerBusy}
                 aria-label="Refresh USB keys"
+                title="Refresh USB keys"
                 onClick={() => refreshUsbKeyStatus({ includeDrives: true, force: true })}
               >
                 <RefreshCw size={14} />
@@ -1206,10 +1296,6 @@ function App() {
               <button type="button" disabled={keyManagerBusy || !canAddKey} onClick={addUsbKeyFromManager}>
                 <Plus size={14} />
                 {selectedDriveHasAllowedKey ? "REKEY USB" : "ADD USB"}
-              </button>
-              <button type="button" disabled={keyManagerBusy} onClick={() => setKeyManagerView("keys")}>
-                <List size={14} />
-                EXISTING KEYS
               </button>
             </div>
           </div>
@@ -1226,6 +1312,7 @@ function App() {
                     type="button"
                     disabled={keyManagerBusy}
                     aria-label={`Remove USB key ${usbKey.index}`}
+                    title={`Remove USB key ${usbKey.index}`}
                     onClick={() => removeUsbKeyFromManager(usbKey.id)}
                   >
                     <Trash2 size={14} />
@@ -1237,9 +1324,10 @@ function App() {
             )}
           </div>
         )}
+        </div>
 
-        <div className={`key-manager-message ${keyManagerMessageIsError ? "danger" : ""}`}>
-          <em>{keyManagerMessage || (keyManagerView === "keys" ? "Remove old keys here." : "Choose a drive.")}</em>
+        <div className={`key-manager-message ${keyManagerMessageIsError ? "danger" : ""}`} role="status">
+          <em title={keyManagerMessage}>{keyManagerMessage}</em>
         </div>
       </div>
     );
@@ -1254,13 +1342,13 @@ function App() {
             <h1>ATHERCRYPT</h1>
           </div>
           <div className="window-controls">
-            <button type="button" className="drive-selector" aria-label={`Drive manager, ${activeProfileName} selected`} onClick={openDriveManager}>
+            <button type="button" className="drive-selector" title="Drive manager" disabled={busy || flushing || setupBusy || startupPending || keyManagerBusy || settingsBusy || driveManagerBusy} aria-label={`Drive manager, ${activeProfileName} selected`} onClick={openDriveManager}>
               <HardDrive size={15} /> <span>{activeProfileName}</span>
             </button>
-            <button type="button" aria-label="Settings" onClick={openSettings}>
+            <button type="button" aria-label="Settings" title="Settings" disabled={busy || flushing || setupBusy || keyManagerBusy || driveManagerBusy || startupPending} onClick={openSettings}>
               <Settings size={14} />
             </button>
-            <button type="button" aria-label="Close" onClick={quitApp}>
+            <button type="button" aria-label="Close" title="Hide to tray" onClick={quitApp}>
               <X size={14} />
             </button>
           </div>
@@ -1268,6 +1356,7 @@ function App() {
 
         <div className="rapsheet-grid">
           {renderSettings()}
+          {renderKeyManager()}
           {!ready ? null : driveManagerOpen ? renderDriveManager() : setupIncomplete ? (
             <section className="access-panel setup-panel">
                 <div className="panel-title">
@@ -1310,7 +1399,7 @@ function App() {
                   </button>
                 ) : null}
 
-                {setupDriveReady ? (
+                {setupDriveReady && setupStatus.rapsheetKeyConfigured && encryptedStorageReady ? (
                   <label className="toggle-row setup-toggle">
                     <input
                       type="checkbox"
@@ -1330,6 +1419,7 @@ function App() {
                         <KeyRound size={18} />
                         <input
                           id="setup-key"
+                          aria-label="New AtherCrypt key"
                           type="password"
                           value={setupKey}
                           onChange={(event) => setSetupKey(event.target.value)}
@@ -1343,6 +1433,7 @@ function App() {
                         <input
                           type="password"
                           value={setupKeyConfirm}
+                          aria-label="Confirm AtherCrypt key"
                           onChange={(event) => setSetupKeyConfirm(event.target.value)}
                           autoComplete="new-password"
                           placeholder="CONFIRM KEY"
@@ -1367,6 +1458,7 @@ function App() {
                       <KeyRound size={18} />
                       <input
                         id="encrypt-key"
+                        aria-label="AtherCrypt key for encryption"
                         type="password"
                         value={setupKey}
                         onChange={(event) => setSetupKey(event.target.value)}
@@ -1394,7 +1486,7 @@ function App() {
 
                 {setupReadyForFinish ? (
                   <div className="setup-options">
-                    <button type="button" disabled={setupBusy} onClick={completeSelectedDriveSetup}>
+                    <button type="button" disabled={setupBusy || startupPending} onClick={completeSelectedDriveSetup}>
                       FINISH DRIVE SETUP
                     </button>
                   </div>
@@ -1436,9 +1528,7 @@ function App() {
 
               <div className="session-timer">
                 <span>{manualLockOnly ? "MANUAL LOCK ONLY" : `DISCONNECT IN ${sessionTime}`}</span>
-                <div className="time-track">
-                  <i style={{ width: `${timePercent}%` }} />
-                </div>
+                <progress className="time-track" max={100} value={timePercent} aria-label="Session time remaining" />
               </div>
 
               <div className="session-actions">
@@ -1456,17 +1546,16 @@ function App() {
                 </button>
               </div>
 
-              {renderKeyManager()}
             </section>
           ) : (
             <section className="access-panel compact-access-panel">
               {!busy && !flushing && !mountTransition ? (
                 <form onSubmit={unlock} className="access-form">
-                  <label htmlFor="rapsheet-key">ENTER ATHERCRYPT KEY</label>
                   <div className="key-field">
                     <KeyRound size={21} />
                     <input
                       id="rapsheet-key"
+                      aria-label="AtherCrypt key"
                       type="password"
                       value={key}
                       onChange={(event) => setKey(event.target.value)}
@@ -1486,7 +1575,8 @@ function App() {
                     <label className="toggle-row">
                       <input
                         type="checkbox"
-                        checked={manualLockOnly}
+                        checked={(usbUnlockReady && !key) || manualLockOnly}
+                        disabled={usbUnlockReady && !key}
                         onChange={(event) => setManualLockOnly(event.target.checked)}
                       />
                       <span className="toggle-slider" />
@@ -1494,6 +1584,7 @@ function App() {
                     </label>
                   )}
 
+                  <div className="access-status">
                   {usbKeyDetected && !syncing ? (
                     <div className="usb-detect-row detected">
                       <Usb size={16} />
@@ -1502,6 +1593,7 @@ function App() {
                   ) : null}
 
                   {syncing ? <div className="sync-notice" role="status">SYNCING ENCRYPTED CHANGES</div> : null}
+                  </div>
 
                   <button className="primary-unlock" disabled={busy || syncing} type="submit">
                     {usbUnlockReady && !key ? "UNLOCK WITH USB" : "UNLOCK"}
@@ -1515,9 +1607,7 @@ function App() {
                     <strong>{processText[0]}</strong>
                     <em>{processText[1]}</em>
                   </div>
-                  <div className="progress-line determinate">
-                    <span style={{ width: `${processProgress}%` }} />
-                  </div>
+                  <progress className="progress-line" max={100} value={processProgress} aria-label="Drive operation progress" />
                 </div>
               ) : null}
             </section>

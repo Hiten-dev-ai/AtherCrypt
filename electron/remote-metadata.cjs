@@ -18,4 +18,9 @@ function safeCryptRemoteName(name, fallback) {
   return name;
 }
 
-module.exports = { safeMetadataFolder, safeCryptRemoteName };
+function isMissingDrivePathResult(result) {
+  return (result?.status === 3 || result?.status === 4) &&
+    /\b(?:directory|file|object) not found\b/i.test(result.stderr || "");
+}
+
+module.exports = { safeMetadataFolder, safeCryptRemoteName, isMissingDrivePathResult };

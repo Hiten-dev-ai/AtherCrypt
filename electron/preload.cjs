@@ -5,11 +5,16 @@ const initialSetupComplete = initialSetupArg ? initialSetupArg.split("=").pop() 
 
 contextBridge.exposeInMainWorld("rapsheet", {
   initialSetupComplete,
+  diagnostics: {
+    export: () => ipcRenderer.invoke("diagnostics:export"),
+    reportRendererEvent: (code) => ipcRenderer.invoke("diagnostics:renderer-event", code),
+  },
   profiles: {
     list: () => ipcRenderer.invoke("profiles:list"),
     create: (name) => ipcRenderer.invoke("profiles:create", name),
     select: (id) => ipcRenderer.invoke("profiles:select", id),
     rename: (id, name) => ipcRenderer.invoke("profiles:rename", id, name),
+    disconnect: (id) => ipcRenderer.invoke("profiles:disconnect", id),
     finishOnboarding: () => ipcRenderer.invoke("profiles:finish-onboarding"),
     onChanged: (callback) => {
       const listener = (_event, payload) => callback(payload);
@@ -35,6 +40,8 @@ contextBridge.exposeInMainWorld("rapsheet", {
   },
   getSessionDuration: () => ipcRenderer.invoke("rapsheet:get-session-duration"),
   setSessionDuration: (minutes) => ipcRenderer.invoke("rapsheet:set-session-duration", minutes),
+  getStorageMode: () => ipcRenderer.invoke("rapsheet:get-storage-mode"),
+  setStorageMode: (mode) => ipcRenderer.invoke("rapsheet:set-storage-mode", mode),
   getDeviceStatus: () => ipcRenderer.invoke("rapsheet:get-device-status"),
   getMountStatus: () => ipcRenderer.invoke("rapsheet:get-mount-status"),
   unlock: (key, options) => ipcRenderer.invoke("rapsheet:unlock", key, options),

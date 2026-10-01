@@ -16,8 +16,11 @@ const {
   finishOnboarding,
   profileForUsbPayload,
 } = require("./profiles.cjs");
-const { safeMetadataFolder, safeCryptRemoteName } = require("./remote-metadata.cjs");
+const { safeMetadataFolder, safeCryptRemoteName, isMissingDrivePathResult } = require("./remote-metadata.cjs");
 const { ROOT_FOLDER, LEGACY_ROOT_FOLDER, planRootRename, rebaseLegacyFolder } = require("./drive-layout.cjs");
+const { createDiagnostics, failureCode } = require("./diagnostics.cjs");
+const { LOCAL_COPY, CLOUD_VFS, storageMode, sessionStorageMode, vfsMountArgs } = require("./mount-options.cjs");
+const { assertVfsCacheClean } = require("./vfs-cache.cjs");
 
 const legacyUserData = path.join(app.getPath("appData"), "Rapsheet");
 const userData = fs.existsSync(legacyUserData) ? legacyUserData : path.join(app.getPath("appData"), "AtherCrypt");
@@ -27,6 +30,7 @@ app.setPath("sessionData", userData);
 app.setName("AtherCrypt");
 
 const isDev = !app.isPackaged;
+const useLocalRenderer = !isDev || process.argv.includes("--local-renderer");
 const testMode = process.env.RAPSHEET_TEST_MODE === "1" || process.argv.includes("--test-mode");
 const startHidden = process.argv.includes("--hidden") || process.argv.includes("--start-hidden");
 let mountProcess = null;
@@ -73,6 +77,15 @@ let mountRcConnection = null;
 let winFspInstalledCached = false;
 let explorerOpenTimer = null;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
+const sourceFingerprint = crypto.createHash("sha256");
+for (const file of ["main.cjs", "preload.cjs", "diagnostics.cjs"]) {
+  sourceFingerprint.update(fs.readFileSync(path.join(__dirname, file)));
+}
+const diagnostics = gotSingleInstanceLock ? createDiagnostics({
+  directory: path.join(userData, "diagnostics"),
+  runtime: { appVersion: app.getVersion(), packaged: app.isPackaged, arch: process.arch, platform: process.platform, sourceFingerprint: sourceFingerprint.digest("hex") },
+}) : null;
+process.on("uncaughtExceptionMonitor", (error) => diagnostics?.record("main-failure", { code: failureCode(error) }));
 
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -103,6 +116,7 @@ const NEW_RAPSHEET_KEY_ITERATIONS = 600_000;
 const CRYPT_KEY_ITERATIONS = 600_000;
 const MOUNT_READY_TIMEOUT_MS = 15_000;
 const GOOGLE_DRIVE_AUTH_TIMEOUT_MS = 120_000;
+const GOOGLE_DRIVE_REQUEST_TIMEOUT_MS = 90_000;
 const SETUP_WINDOW_HEIGHT = 320;
 const MAX_USB_KEYS = 3;
 const USB_KEY_FILE = "rapsheet.key";
@@ -140,8 +154,8 @@ function rcloneMountLogPath() {
   return path.join(profileStateDir(), "rclone-mount.log");
 }
 
-function rcloneVfsCacheDir() {
-  const dir = path.join(profileStateDir(), "vfs-cache");
+function rcloneVfsCacheDir(mode = LOCAL_COPY) {
+  const dir = path.join(profileStateDir(), mode === CLOUD_VFS ? "cloud-vfs-cache" : "vfs-cache");
   assertPathInsideState(dir);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
@@ -220,6 +234,7 @@ function bundledWinFspInstallerPath() {
 
 function runRclone(args, options = {}) {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     const { timeoutMs = 0, ...spawnOptions } = options;
     const proc = childProcess.spawn(bundledRclonePath(), ["--config", privateRcloneConfigPath(), ...args], {
       cwd: appRoot(),
@@ -234,11 +249,10 @@ function runRclone(args, options = {}) {
     const timeout = timeoutMs
       ? setTimeout(() => {
           if (settled) return;
-          settled = true;
           try {
             proc.kill();
           } catch {}
-          resolve({ status: 124, stdout, stderr: stderr || "rclone timed out." });
+          finish({ status: 124, stdout, stderr: `rclone timed out.\n${stderr}` });
         }, timeoutMs)
       : null;
 
@@ -246,6 +260,13 @@ function runRclone(args, options = {}) {
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
+      diagnostics?.record("command-finish", {
+        operation: `rclone:${args[0]}`,
+        status: typeof result.status === "number" ? result.status : -1,
+        elapsedMs: Date.now() - startedAt,
+        ok: result.status === 0,
+        code: result.status === 0 ? "none" : failureCode(result),
+      });
       resolve(result);
     };
 
@@ -266,6 +287,7 @@ function runRclone(args, options = {}) {
 
 function runCommand(command, args, options = {}) {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     const { timeoutMs = 0, ...spawnOptions } = options;
     let proc;
     let stdout = "";
@@ -277,6 +299,15 @@ function runCommand(command, args, options = {}) {
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
+      if (result.status !== 0 || Date.now() - startedAt >= 500) {
+        diagnostics?.record("command-finish", {
+          operation: `system:${path.basename(command).toLowerCase()}`,
+          status: typeof result.status === "number" ? result.status : -1,
+          elapsedMs: Date.now() - startedAt,
+          ok: result.status === 0,
+          code: result.status === 0 ? "none" : failureCode(result),
+        });
+      }
       resolve(result);
     };
 
@@ -360,6 +391,12 @@ async function waitForMountControl(timeoutMs = 3000) {
 }
 
 async function waitForVfsWrites(timeoutMs = 15000) {
+  const initial = await mountRcRequest("vfs/queue", {}, 1500);
+  for (const item of initial.queue || []) {
+    if (!item.uploading && item.expiry > 0) {
+      await mountRcRequest("vfs/queue-set-expiry", { id: item.id, expiry: 0 }, 1500).catch(() => {});
+    }
+  }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const status = await mountRcRequest("vfs/stats", {}, 1500);
@@ -367,13 +404,17 @@ async function waitForVfsWrites(timeoutMs = 15000) {
     if (cache?.erroredFiles || cache?.outOfSpace) {
       throw new Error("VFS has unfinished file errors. Keep the Drive mounted and resolve them before locking.");
     }
-    if (cache && !cache.uploadsQueued && !cache.uploadsInProgress) return;
+    if (cache && !cache.uploadsQueued && !cache.uploadsInProgress) {
+      await assertVfsCacheClean(rcloneVfsCacheDir(sessionStorageMode(readLocalSession())));
+      return;
+    }
     await wait(150);
   }
   throw new Error("VFS is still writing files. Close open files and retry locking.");
 }
 
 function setMountState(state, message = "") {
+  if (mountState.state !== state) diagnostics?.record("mount-state", { state });
   mountState = { state, message };
 }
 
@@ -470,6 +511,7 @@ function freshDeviceConfig() {
     mount: {
       windowsDrive: "R:",
       autoEjectOnExit: false,
+      storageMode: CLOUD_VFS,
     },
     session: {
       durationMin: 60,
@@ -564,6 +606,7 @@ function loadDeviceConfig(profileId = activeProfileId) {
     mount: {
       windowsDrive: legacyMount.windowsDrive || legacyMount.windows_drive || DEFAULT_MOUNT_DRIVE,
       autoEjectOnExit: legacyMount.autoEjectOnExit ?? legacyMount.auto_eject_on_exit ?? false,
+      storageMode: storageMode(rawConfig),
     },
     session: {
       durationMin: Math.min(180, Math.max(5, Number(rawConfig.session?.durationMin) || 60)),
@@ -792,6 +835,9 @@ function formatRapsheetError(raw, fallback = "An unexpected error occurred.") {
 
   if (!cleaned) return fallback;
 
+  if (failureCode({ message: cleaned }) === "rate-limit") {
+    return "Google Drive API quota reached. Cloud operations may stall until Google allows requests again. Check the OAuth project's Drive API quota; cached changes are preserved.";
+  }
   if (looksLikeGoogleAuthFailure(lower)) {
     return "Google Drive authorization failed or was cancelled.";
   }
@@ -805,9 +851,7 @@ function formatRapsheetError(raw, fallback = "An unexpected error occurred.") {
   ) {
     return "Network connection error. Check your internet connection and try again.";
   }
-  if (lower.includes("quota") || lower.includes("user rate limit exceeded") || lower.includes("quotaexceeded")) {
-    return "Google Drive quota exceeded or rate limit reached.";
-  }
+  if (lower.includes("quota") || lower.includes("user rate limit exceeded")) return "Google Drive quota exceeded or rate limit reached.";
   if (lower.includes("directory not empty") || lower.includes("directory is not empty")) {
     return "Target directory is in use or not empty.";
   }
@@ -870,7 +914,7 @@ function rcloneFailureMessage(result, fallback) {
 function recentMountFailureLog() {
   try {
     const cleaned = cleanRcloneOutput(fs.readFileSync(rcloneMountLogPath(), "utf8"));
-    const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter((line) => line && !line.includes("starting fixed-drive VFS mount"));
     if (!lines.length) return "";
     return formatRapsheetError(lines[lines.length - 1], "");
   } catch {
@@ -923,11 +967,12 @@ async function discardBrokenGoogleDriveRemote() {
 }
 
 async function probeGoogleDriveRemote() {
-  return runRclone(["lsf", `${RAPSHEET_REMOTE}:`, "--max-depth", "1"], { timeoutMs: 12000 });
+  return runRclone(["lsf", `${RAPSHEET_REMOTE}:`, "--max-depth", "1"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
 }
 
 async function listRemoteRootEntries(remote) {
-  const result = await runRclone(["lsjson", `${remote}:`, "--dirs-only", "--no-modtime", "--no-mimetype"], { timeoutMs: 12000 });
+  const result = await runRclone(["lsjson", `${remote}:`, "--dirs-only", "--no-modtime", "--no-mimetype"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+  if (result.status === 124) throw new Error("Google Drive did not respond while listing folders. Check the connection and retry.");
   if (result.status !== 0) throw new Error(rcloneFailureMessage(result, "Could not inspect Google Drive folders."));
   try {
     const entries = JSON.parse(result.stdout);
@@ -941,10 +986,10 @@ async function listRemoteRootEntries(remote) {
 
 async function findRemoteFolder(remote, folder) {
   const remotePath = googleDrivePath(remote, folder);
-  const direct = await runRclone(["lsf", remotePath, "--max-depth", "1"], { timeoutMs: 12000 });
+  const direct = await runRclone(["lsf", remotePath, "--max-depth", "1"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
   if (direct.status === 0) return { ok: true, folder, remotePath };
 
-  const root = await runRclone(["lsf", `${remote}:`, "--dirs-only"], { timeoutMs: 12000 });
+  const root = await runRclone(["lsf", `${remote}:`, "--dirs-only"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
   if (root.status !== 0) {
     return {
       ok: false,
@@ -973,8 +1018,11 @@ async function findRemoteFolder(remote, folder) {
 }
 
 async function remoteFolderHasEntries(remote, folder) {
-  const result = await runRclone(["lsf", googleDrivePath(remote, folder), "--max-depth", "1"], { timeoutMs: 12000 });
-  return result.status === 0 && Boolean(result.stdout.trim());
+  const result = await runRclone(["lsf", googleDrivePath(remote, folder), "--max-depth", "1"], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+  if (isMissingDrivePathResult(result)) return false;
+  if (result.status === 124) throw new Error("Google Drive did not respond while checking encrypted storage. Check the connection and retry.");
+  if (result.status !== 0) throw new Error(rcloneFailureMessage(result, "Could not check encrypted Google Drive storage."));
+  return Boolean(result.stdout.trim());
 }
 
 async function hasUnrecognizedEncryptedStorage(remote, rootEntries = null) {
@@ -988,7 +1036,7 @@ async function hasUnrecognizedEncryptedStorage(remote, rootEntries = null) {
 
 async function ensureRemoteFolder(remote, folder) {
   const remotePath = googleDrivePath(remote, folder);
-  const result = await runRclone(["mkdir", remotePath], { timeoutMs: 30000 });
+  const result = await runRclone(["mkdir", remotePath], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
   if (result.status !== 0) {
     throw new Error(rcloneFailureMessage(result, `Could not create Google Drive folder: ${remotePath}`));
   }
@@ -1383,7 +1431,11 @@ async function readRemoteSetupMetadata(remote = RAPSHEET_REMOTE, folder = RAPSHE
   for (const remotePath of [...new Set(paths)]) {
     const root = remotePath.slice(`${remote}:`.length).split("/")[0];
     if (!roots.includes(root)) continue;
-    const result = await runRclone(["cat", remotePath], { timeoutMs: 12000 });
+    const result = await runRclone(["cat", remotePath], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+    if (result.status === 124) throw new Error("Google Drive did not respond while reading setup metadata. Check the connection and retry.");
+    if (result.status !== 0 && !isMissingDrivePathResult(result)) {
+      throw new Error(rcloneFailureMessage(result, "Could not read Google Drive setup metadata."));
+    }
     const metadata = await parseRemoteSetupMetadataResult(result);
     if (metadata) return metadata;
   }
@@ -1453,7 +1505,7 @@ async function writeRemoteSetupMetadata(config) {
   fs.writeFileSync(tempPath, JSON.stringify(remoteSetupMetadataFromConfig(config), null, 2), "utf8");
 
   try {
-    const result = await runRclone(["copyto", tempPath, remotePath], { timeoutMs: 30000 });
+    const result = await runRclone(["copyto", tempPath, remotePath], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
     if (result.status !== 0) {
       throw new Error(rcloneFailureMessage(result, `Could not write AtherCrypt metadata: ${remotePath}`));
     }
@@ -1518,7 +1570,8 @@ async function migrateLegacyRootFolder(config) {
   if (!plan) return false;
 
   const metadataFolder = plan.move ? LEGACY_ROOT_CONFIG_FOLDER : RAPSHEET_CONFIG_FOLDER;
-  const metadataResult = await runRclone(["cat", remoteSetupMetadataPath(remote, metadataFolder)], { timeoutMs: 12000 });
+  const metadataResult = await runRclone(["cat", remoteSetupMetadataPath(remote, metadataFolder)], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
+  if (metadataResult.status === 124) throw new Error("Google Drive did not respond while verifying the existing vault. Retry setup; no data was moved.");
   const metadata = await parseRemoteSetupMetadataResult(metadataResult);
   if (
     metadata?.type !== "rapsheet-setup" || !hasValidKeyMaterial(metadata.security) ||
@@ -1535,7 +1588,7 @@ async function migrateLegacyRootFolder(config) {
     if (!sourceId || sourceId.includes("\t")) {
       throw new Error("The Rapsheet folder has no unique Google Drive ID. It was not renamed.");
     }
-    const featuresResult = await runRclone(["backend", "features", `${remote}:`], { timeoutMs: 12000 });
+    const featuresResult = await runRclone(["backend", "features", `${remote}:`], { timeoutMs: GOOGLE_DRIVE_REQUEST_TIMEOUT_MS });
     let supportsDirectoryMove = false;
     try { supportsDirectoryMove = featuresResult.status === 0 && JSON.parse(featuresResult.stdout).Features?.DirMove === true; } catch {}
     if (!supportsDirectoryMove) {
@@ -1935,17 +1988,13 @@ async function ensureCryptRemote(config, key) {
   const remoteName = cryptRemoteName(config);
   const password = deriveCryptPassword(key, salt, "crypt-password");
   const password2 = deriveCryptPassword(key, salt, "crypt-salt");
-  const remotes = await listRcloneRemotes();
-  if (remotes.includes(remoteName)) {
-    await deleteRcloneRemote(remoteName);
-  }
+  const existing = parseRcloneConfig()[remoteName];
+  if (existing && existing.type !== "crypt") throw new Error("The encrypted remote has an unexpected type. Existing configuration was preserved.");
+  const command = existing ? ["config", "update", remoteName] : ["config", "create", remoteName, "crypt"];
 
   const result = await runRclone(
     [
-      "config",
-      "create",
-      remoteName,
-      "crypt",
+      ...command,
       "remote",
       localSecureDir(),
       "filename_encryption",
@@ -1958,6 +2007,7 @@ async function ensureCryptRemote(config, key) {
       password2,
       "--obscure",
       "--non-interactive",
+      "--no-output",
     ],
     { timeoutMs: 15000 },
   );
@@ -2151,6 +2201,7 @@ async function setupStatus(options = {}) {
       folderReady: true,
       winFspInstalled,
       mountDrive: config.mount.windowsDrive || DEFAULT_MOUNT_DRIVE,
+      storageMode: storageMode(config),
       removableDrives: [],
       startupInstalled,
       requiresUsbKey: config.security.requireUsbKey,
@@ -2179,6 +2230,7 @@ async function setupStatus(options = {}) {
       folderReady,
       winFspInstalled,
       mountDrive: config.mount.windowsDrive || DEFAULT_MOUNT_DRIVE,
+      storageMode: storageMode(config),
       removableDrives: [],
       startupInstalled,
       requiresUsbKey: false,
@@ -2214,6 +2266,7 @@ async function setupStatus(options = {}) {
     folderReady,
     winFspInstalled,
     mountDrive: config.mount.windowsDrive || DEFAULT_MOUNT_DRIVE,
+    storageMode: storageMode(config),
     removableDrives: [],
     startupInstalled,
     requiresUsbKey: config.security.requireUsbKey,
@@ -2702,18 +2755,16 @@ function hideMainWindowToTray() {
 }
 
 async function resetAccountForReconnect() {
-  stopBackgroundSync();
-  await lockAndSyncSession(loadDeviceConfig());
-
-  for (const target of [privateRcloneConfigPath(), localSessionPath()]) {
-    try { fs.rmSync(target, { force: true }); } catch {}
+  if (mountedDrive || mountProcess || inFlightLockPromise || inFlightMountPromise || unlockOperationInFlight || autoMounting) {
+    throw new Error("Lock the Drive and wait for sync before disconnecting.");
   }
-  for (const dir of [localSecureDir(), rcloneVfsCacheDir()]) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      fs.rmSync(path.join(dir, entry.name), { recursive: true, force: true });
-    }
-  }
-  fs.writeFileSync(deviceConfigPath(), JSON.stringify(freshDeviceConfig(), null, 2), "utf8");
+  if (fs.existsSync(localSessionPath())) throw new Error("Sync pending changes before disconnecting. Cached files were preserved.");
+  const previous = loadDeviceConfig();
+  const next = freshDeviceConfig();
+  next.mount.storageMode = storageMode(previous);
+  next.startupEnabled = previous.startupEnabled;
+  saveDeviceConfig(next);
+  fs.rmSync(privateRcloneConfigPath(), { force: true });
   setMountState("idle");
 }
 
@@ -2995,6 +3046,7 @@ function stopBackgroundSync() {
 }
 
 async function backgroundSyncOnce() {
+  if (storageMode(loadDeviceConfig()) === CLOUD_VFS) return;
   if (backgroundSyncPromise) return backgroundSyncPromise;
   if (!mountedDrive || !isMountedDriveReady(mountedDrive)) return;
   backgroundSyncRunning = true;
@@ -3011,6 +3063,7 @@ async function backgroundSyncOnce() {
 
 function startBackgroundSync() {
   stopBackgroundSync();
+  if (storageMode(loadDeviceConfig()) === CLOUD_VFS) return;
   backgroundSyncTimer = setInterval(() => {
     backgroundSyncOnce().catch(() => {});
   }, BACKGROUND_SYNC_INTERVAL_MS);
@@ -3026,9 +3079,15 @@ async function lockAndSyncSession(config = loadDeviceConfig()) {
     stopBackgroundSync();
     const runningBackgroundSync = backgroundSyncPromise;
     const hadSession = Boolean(mountProcess || mountedDrive) || fs.existsSync(localSessionPath());
+    let mode;
     setMountState("locking", "Unmounting AtherCrypt drive.");
     try {
+      mode = sessionStorageMode(readLocalSession() || { storageMode: storageMode(config) });
+      if (!mountProcess && fs.existsSync(localSessionPath())) {
+        await recoverPendingLocalSession(config);
+      }
       await unmountGoogleDrive();
+      if (hadSession) await assertVfsCacheClean(rcloneVfsCacheDir(mode));
       markLocalSessionVfsFlushed();
     } catch (error) {
       setMountState("error", formatRapsheetError(error, "Could not unmount Drive."));
@@ -3036,11 +3095,11 @@ async function lockAndSyncSession(config = loadDeviceConfig()) {
       throw error;
     }
     finishLockUnmount?.({ ok: true });
-    notifyRenderer("rapsheet:drive-unmounted", { profileId: activeProfileId, syncing: hadSession });
+    notifyRenderer("rapsheet:drive-unmounted", { profileId: activeProfileId, syncing: hadSession && mode === LOCAL_COPY });
     setMountState("syncing", "Syncing encrypted data to Google Drive.");
     if (runningBackgroundSync) await runningBackgroundSync;
 
-    if (!hadSession || !hasEncryptedStorage(config)) {
+    if (!hadSession || !hasEncryptedStorage(config) || mode === CLOUD_VFS) {
       clearLocalSession();
       setMountState("idle");
       notifyRenderer("rapsheet:sync-state", { state: "idle", profileId: activeProfileId });
@@ -3079,6 +3138,7 @@ function writeLocalSession(config, drive) {
     secure: localSecureDir(),
     remotePath: encryptedStoragePath(config),
     profileId: activeProfileId,
+    storageMode: storageMode(config),
     vfsFlushed: false,
   });
 }
@@ -3170,6 +3230,7 @@ async function recoverPendingLocalSession(config) {
   try {
     const session = readLocalSession();
     if (!session) throw new Error("The pending sync record is damaged. Local encrypted data has been preserved.");
+    const mode = sessionStorageMode(session);
     if (
       path.resolve(String(session.secure || "")) !== path.resolve(localSecureDir()) ||
       session.remotePath !== encryptedStoragePath(config) ||
@@ -3179,13 +3240,14 @@ async function recoverPendingLocalSession(config) {
     }
     await stopRecordedMountProcess();
     if (!session.vfsFlushed) {
-      ensureCryptRemotePointsLocal(config);
-      await startFixedDriveMount(config, config.mount.windowsDrive || "R:");
+      ensureCryptRemoteTarget(config, mode);
+      await startFixedDriveMount(config, config.mount.windowsDrive || "R:", mode);
       await waitForVfsWrites(60000);
       await unmountGoogleDrive();
+      await assertVfsCacheClean(rcloneVfsCacheDir(mode));
       markLocalSessionVfsFlushed();
     }
-    await pushCiphertextToDrive(config, { force: true });
+    if (mode === LOCAL_COPY) await pushCiphertextToDrive(config, { force: true });
     clearLocalSession();
     setMountState("idle");
     return true;
@@ -3204,17 +3266,21 @@ function hasLocalSetupReady() {
 }
 
 function ensureCryptRemotePointsLocal(config) {
+  ensureCryptRemoteTarget(config, LOCAL_COPY);
+}
+
+function ensureCryptRemoteTarget(config, mode = storageMode(config)) {
   const remoteName = cryptRemoteName(config);
   const section = parseRcloneConfig()[remoteName];
   if (!section || section.type !== "crypt" || !section.password || !section.password2) return;
 
-  const target = path.resolve(localSecureDir());
-  if (path.resolve(String(section.remote || "")) === target) return;
+  const target = mode === CLOUD_VFS ? encryptedStoragePath(config) : path.resolve(localSecureDir());
+  if (String(section.remote || "") === target) return;
 
   writeRcloneConfigSection(remoteName, { ...section, remote: target });
 }
 
-async function startFixedDriveMount(config, drive) {
+async function startFixedDriveMount(config, drive, mode = storageMode(config)) {
   if (isMountedDriveReady(drive)) throw new Error(`Drive ${drive} is already in use.`);
   const remotePath = `${cryptRemoteName(config)}:`;
   const mountLogPath = rcloneMountLogPath();
@@ -3225,7 +3291,7 @@ async function startFixedDriveMount(config, drive) {
   };
   const baseArgs = [
     "--config", privateRcloneConfigPath(),
-    "--cache-dir", rcloneVfsCacheDir(),
+    "--cache-dir", rcloneVfsCacheDir(mode),
     "--log-file", mountLogPath,
     "--log-level", "NOTICE",
     "--rc", "--rc-addr", `127.0.0.1:${mountControl.port}`,
@@ -3235,20 +3301,7 @@ async function startFixedDriveMount(config, drive) {
     "--checkers", "8",
     "mount", remotePath, drive,
     "--volname", DRIVE_LABEL,
-    "--vfs-cache-mode", "full",
-    "--vfs-write-back", "0s",
-    "--vfs-cache-max-size", "2G",
-    "--vfs-cache-max-age", "24h",
-    "--vfs-cache-poll-interval", "5m",
-    "--vfs-fast-fingerprint",
-    "--vfs-links",
-    "--vfs-read-ahead", "128M",
-    "--vfs-read-chunk-size", "64M",
-    "--vfs-read-chunk-size-limit", "512M",
-    "--buffer-size", "24M",
-    "--dir-cache-time", "24h",
-    "--poll-interval", "1m",
-    "--attr-timeout", "1h",
+    ...vfsMountArgs(mode),
   ];
 
   try {
@@ -3290,7 +3343,7 @@ async function startFixedDriveMount(config, drive) {
   });
   proc.once("error", (error) => { mountExit = { code: 1, signal: "", error }; });
 
-  const deadline = Date.now() + MOUNT_READY_TIMEOUT_MS;
+  const deadline = Date.now() + (mode === CLOUD_VFS ? GOOGLE_DRIVE_REQUEST_TIMEOUT_MS : MOUNT_READY_TIMEOUT_MS);
   while (Date.now() < deadline) {
     if (isMountedDriveReady(drive)) break;
     if (mountExit) break;
@@ -3331,10 +3384,12 @@ async function mountGoogleDrive(config) {
       setMountState("mounting", "Consolidating the Google Drive layout.");
       await ensureCanonicalDriveLayout(config);
     }
-    setMountState("mounting", "Syncing encrypted vault from Google Drive.");
-    await pullCiphertextFromDrive(config);
+    if (storageMode(config) === LOCAL_COPY) {
+      setMountState("mounting", "Syncing encrypted vault from Google Drive.");
+      await pullCiphertextFromDrive(config);
+    }
     writeLocalSession(config, drive);
-    ensureCryptRemotePointsLocal(config);
+    ensureCryptRemoteTarget(config);
     setMountState("mounting", "Starting fixed-drive VFS mount.");
     const mounted = await startFixedDriveMount(config, drive);
     setMountState("mounted");
@@ -3362,8 +3417,9 @@ async function unmountGoogleDrive(options = {}) {
   }
 
   if (!options.force && isMountedDriveReady(drive)) {
-    setMountState("locking", "Finishing local VFS writes.");
-    await waitForVfsWrites();
+    const cloud = sessionStorageMode(readLocalSession()) === CLOUD_VFS;
+    setMountState("locking", cloud ? "Uploading pending file changes." : "Finishing local VFS writes.");
+    await waitForVfsWrites(cloud ? 60000 : 15000);
     await Promise.race([
       mountRcRequest("core/quit", {}, 3000).catch(() => {}),
       wait(200),
@@ -3410,12 +3466,13 @@ function mountedSessionStatus() {
     manualLockOnly: mounted && currentSessionManualLockOnly,
     sessionEndsAt: mounted && !currentSessionManualLockOnly ? sessionDeadline : 0,
     sessionDurationMs: sessionDurationMs(config),
+    storageMode: storageMode(config),
   };
 }
 
 function isTrustedRendererUrl(url) {
   if (typeof url !== "string" || !url) return false;
-  if (isDev) return url.startsWith("http://127.0.0.1:5288/");
+  if (!useLocalRenderer) return url.startsWith("http://127.0.0.1:5288/");
   try {
     const parsed = new URL(url);
     return parsed.protocol === "file:" && path.resolve(fileURLToPath(parsed)) === path.resolve(rendererIndexPath());
@@ -3430,11 +3487,35 @@ function isTrustedRendererEvent(event) {
 }
 
 function registerTrustedHandler(channel, handler) {
-  ipcMain.handle(channel, (event, ...args) => {
+  ipcMain.handle(channel, async (event, ...args) => {
     if (!isTrustedRendererEvent(event)) {
       return { ok: false, message: "Blocked request from an untrusted page." };
     }
-    return handler(event, ...args);
+    const quiet = channel.startsWith("diagnostics:") || /:(get-|list$|check-|resize-|minimize-|close-)/.test(channel);
+    const finish = quiet ? null : diagnostics?.start(channel);
+    try {
+      const result = await handler(event, ...args);
+      const diagnosticId = finish?.(result);
+      return result?.ok === false && diagnosticId ? { ...result, diagnosticId } : result;
+    } catch (error) {
+      const diagnosticId = finish?.(null, error) || diagnostics?.record("main-failure", { code: failureCode(error) });
+      if (quiet) throw error;
+      return { ok: false, message: formatRapsheetError(error, "The operation failed."), diagnosticId };
+    }
+  });
+}
+
+function diagnosticReport() {
+  const config = loadDeviceConfig();
+  const status = mountedSessionStatus();
+  return diagnostics.report({
+    ...status,
+    pendingSync: fs.existsSync(localSessionPath()),
+    winFspInstalled: winFspInstalledCached,
+    setupComplete: hasCompletedSetup(config),
+    remoteConfigured: Boolean(parseRcloneConfig()[config.googleDrive.remote]?.type === "drive"),
+    usbDetected: Boolean(activeTrustedUsbKeyPath),
+    profileCount: profileCatalog?.profiles?.length || 0,
   });
 }
 
@@ -3478,6 +3559,9 @@ function createWindow() {
     if (!isTrustedRendererUrl(url)) event.preventDefault();
   });
   win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  win.webContents.on("did-finish-load", () => diagnostics?.record("renderer-loaded"));
+  win.webContents.on("did-fail-load", (_event, code) => diagnostics?.record("renderer-failure", { code: "renderer-load", status: code }));
+  win.webContents.on("render-process-gone", () => diagnostics?.record("renderer-exit", { code: "renderer-crash" }));
 
   win.on("minimize", (event) => {
     event.preventDefault();
@@ -3494,7 +3578,7 @@ function createWindow() {
     if (mainWindow === win) mainWindow = null;
   });
 
-  if (isDev) {
+  if (!useLocalRenderer) {
     win.loadURL("http://127.0.0.1:5288");
   } else {
     win.loadFile(rendererIndexPath());
@@ -3528,6 +3612,36 @@ app.whenReady().then(() => {
   }
   createTray();
 
+  let lastRendererDiagnosticAt = 0;
+  let rendererReadyReported = false;
+  registerTrustedHandler("diagnostics:renderer-event", (_event, code) => {
+    if (code === "renderer-ready") {
+      if (!rendererReadyReported) diagnostics?.record("renderer-ready");
+      rendererReadyReported = true;
+      return { ok: true };
+    }
+    if (!["renderer-error", "renderer-rejection", "csp-script", "csp-style", "csp-connect"].includes(code)) return { ok: false };
+    if (Date.now() - lastRendererDiagnosticAt >= 1000) {
+      diagnostics?.record("renderer-failure", { code });
+      lastRendererDiagnosticAt = Date.now();
+    }
+    return { ok: true };
+  });
+  registerTrustedHandler("diagnostics:export", async () => {
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: "Export AtherCrypt diagnostics",
+      defaultPath: `AtherCrypt-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: "Diagnostic report", extensions: ["json"] }],
+    });
+    if (result.canceled || !result.filePath) return { ok: true, cancelled: true };
+    try {
+      fs.writeFileSync(result.filePath, JSON.stringify(diagnosticReport(), null, 2), { mode: 0o600 });
+      return { ok: true, message: "Diagnostic report saved." };
+    } catch {
+      return { ok: false, message: "Could not save the diagnostic report. Choose another location." };
+    }
+  });
+
   registerTrustedHandler("profiles:list", () => ({ ok: true, ...driveProfilesStatus() }));
   registerTrustedHandler("profiles:create", (_event, name) => {
     try { return { ok: true, ...createDriveProfile(name) }; }
@@ -3540,6 +3654,12 @@ app.whenReady().then(() => {
   registerTrustedHandler("profiles:rename", (_event, id, name) => {
     try { return { ok: true, ...renameDriveProfile(id, name) }; }
     catch (error) { return { ok: false, message: error.message }; }
+  });
+  registerTrustedHandler("profiles:disconnect", async (_event, id) => {
+    assertProfileCanChange();
+    activateDriveProfile(id);
+    await runProfileAction(() => resetAccountForReconnect());
+    return { ok: true, message: "Account disconnected. Google Drive files were not removed.", ...driveProfilesStatus() };
   });
   registerTrustedHandler("profiles:finish-onboarding", () => {
     try { return { ok: true, ...completeDriveOnboarding() }; }
@@ -3575,6 +3695,15 @@ app.whenReady().then(() => {
     }
   }));
   registerTrustedHandler("rapsheet:get-session-duration", () => loadDeviceConfig().session?.durationMin || 60);
+  registerTrustedHandler("rapsheet:get-storage-mode", () => ({ ok: true, storageMode: storageMode(loadDeviceConfig()) }));
+  registerTrustedHandler("rapsheet:set-storage-mode", (_event, mode) => {
+    if (![LOCAL_COPY, CLOUD_VFS].includes(mode)) return { ok: false, message: "Invalid storage mode." };
+    assertProfileCanChange();
+    const config = loadDeviceConfig();
+    config.mount.storageMode = mode;
+    saveDeviceConfig(config);
+    return { ok: true, storageMode: mode };
+  });
   registerTrustedHandler("rapsheet:set-session-duration", (_event, minutes) => {
     const clamped = Math.min(180, Math.max(5, Math.round(Number(minutes)) || 60));
     const config = loadDeviceConfig();
@@ -3616,6 +3745,7 @@ app.whenReady().then(() => {
     }
 
     let mountInfo;
+    let sessionEndsAt = 0;
     try {
       if (unlockingWithUsb) {
         if (portableUnlockAvailable) {
@@ -3650,7 +3780,7 @@ app.whenReady().then(() => {
         return { ok: false, message: "AtherCrypt key was removed during unlock." };
       }
       autoMountSuppressed = false;
-      const sessionEndsAt = startSessionCountdown(currentSessionManualLockOnly);
+      sessionEndsAt = startSessionCountdown(currentSessionManualLockOnly);
       startBackgroundSync();
       scheduleExplorerOpen(mountInfo.drive);
     } catch (error) {
@@ -3675,6 +3805,7 @@ app.whenReady().then(() => {
       sessionDurationMs: sessionDurationMs(config),
     };
     } catch (error) {
+      diagnostics?.record("main-failure", { code: failureCode(error) });
       return { ok: false, message: formatRapsheetError(error, "Could not unlock this Drive."), locked: !mountedDrive };
     } finally {
       unlockOperationInFlight = false;
