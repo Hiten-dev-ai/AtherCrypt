@@ -1,5 +1,7 @@
 # Diagnostics And Debugging
 
+Find report/IPC owners in the [desktop area map](project-map/areas/desktop.md#diagnostics), and choose checks from the [verification map](project-map/areas/verification.md). The dated evidence below retains its original scope; current map-review outcomes are recorded separately.
+
 ## Feedback Loop
 
 1. Start the active source checkout with `rtk npm run dev:local`. This builds the UI and runs the current Electron source with `--local-renderer`, without Vite or installer packaging. `rtk npm run dev` remains available for hot reload; the old VBScript launcher hung before starting Electron during this pass. Close the installed app first; the single-instance lock otherwise brings the already-running app forward. Do not run destructive setup resets against real data.

@@ -1,5 +1,7 @@
 # Data And Workflow Boundaries
 
+For implementation ownership and immediate consumers, use the [vault area map](project-map/areas/vault.md) and [mount/recovery flow](project-map/flows.md#unlock-mount-lock-and-recovery). This guide remains the authority for data-preservation boundaries.
+
 ## Persistence
 
 Existing writable state stays under `%APPDATA%\Rapsheet\state`; fresh installs use `%APPDATA%\AtherCrypt\state`. The `legacy` profile uses that root. Other profiles are isolated under `state/profiles/<id>/`. `profiles.json` owns selection, names, and first-run completion. Each profile owns `device.json`, `rclone.conf`, `local-session.json`, `secure/`, `vfs-cache/` (local-copy) and `cloud-vfs-cache/` (cloud). Never merge the two caches. VFS cache contains plaintext; `secure/` contains ciphertext.

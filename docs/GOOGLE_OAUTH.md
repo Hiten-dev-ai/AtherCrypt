@@ -1,5 +1,7 @@
 # Google Sign-In Configuration
 
+Implementation routing: [OAuth owners and callers](project-map/areas/vault.md#google-authorization), [reauthorization flow](project-map/flows.md#reauthorize-the-selected-vault), and [build/CI gates](project-map/areas/tooling.md#build-and-ci). This guide owns publisher configuration and distribution prerequisites.
+
 ## Current Status
 
 Publisher OAuth support is implemented, but no AtherCrypt Google Cloud project/Desktop client has been supplied yet. Existing connections are not automatically changed. New default sign-in and release packaging fail clearly when publisher configuration is missing; they never silently fall back to rclone's shared project. Unit/browser fixtures do not prove live Google authorization or restored quota.

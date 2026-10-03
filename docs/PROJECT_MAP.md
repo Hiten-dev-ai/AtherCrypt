@@ -1,31 +1,77 @@
 # AtherCrypt Project Map
 
-Active checkout: `D:\Projects\AtherCrypt` (formerly `Rapsheet`). Windows Electron main process + React/Vite renderer + rclone/WinFsp. Start with a route below, then read the named owner and immediate callers. Source is authoritative; use a narrow search only when a route is stale and update it in the same change.
+AtherCrypt is one Windows desktop app: Electron main process, sandboxed React/Vite renderer, bundled rclone, and WinFsp. It mounts an encrypted Google Drive vault at fixed `R:`. Each Drive profile owns credentials, metadata, caches, and recovery state; one profile mounts at a time. There is no separate server, database, workspace package, or nested first-party project.
 
-## Routing
+Read [AGENTS.md](../AGENTS.md), use the routing table, then read the named implementation and immediate callers. Paths below are repository-relative; the root is the directory containing `package.json`. Read the applicable [data boundaries](DATA_SAFETY.md), [diagnostics](DIAGNOSTICS.md), and [publisher OAuth guide](GOOGLE_OAUTH.md) before edits.
 
-| Task | Start Here | Verify |
-| --- | --- | --- |
-| Startup, tray, first-run, window | `electron/main.cjs`: `hasLocalSetupReady`, `createWindow`; renderer startup effect | Source wrapper, clean-state fixture |
-| Profiles, multi-account, Drive manager/removal | `electron/profiles.cjs`: `removeProfile`; main `activateDriveProfile`, `disconnectDriveProfile`; renderer `disconnectAccount`, `renderDriveManager` | Profile/workflow tests; renderer last/second-Drive fixtures |
-| Google sign-in, client selection, reauthorization | `electron/google-oauth.cjs`; main `publisherGoogleClient`, `authorizeGoogleDrive`, `verifyGoogleDriveAuthorization`; preload `googleOAuth`; renderer `updateGoogleConnection`, `renderSettings` | `tests/google-oauth.test.cjs`, workflow/renderer tests; [publisher configuration](GOOGLE_OAUTH.md); live OAuth |
-| Google setup, restore | main `connectGoogleDrive`, `prepareGoogleDriveSetup`, `readRemoteSetupMetadata`; `electron/remote-metadata.cjs`; renderer `connectAndPrepareGoogleDrive` | Metadata/workflow tests; live OAuth |
-| Drive-folder rename | `electron/drive-layout.cjs`; main `migrateLegacyRootFolder`, `ensureCanonicalDriveLayout` | `tests/drive-layout.test.cjs`; folder-ID check |
-| Password, crypt, encryption | main `verifyRapsheetKey`, `ensureCryptRemote`, `encryptStorageWithRapsheetKey` | Workflow tests; isolated vault |
-| USB enrollment/detection/routing | main `removableDriveRoots`, `usbDriveIdentity`, `installUsbKey`, `autoMountFromTrustedUsb`; profiles `profileForUsbPayload`; renderer `renderKeyManager` | Profile/workflow tests; physical USB |
-| Unlock, mount, Explorer, lock/sync | main `rapsheet:unlock`, `mountGoogleDrive`, `startFixedDriveMount`, `scheduleExplorerOpen`, `lockAndSyncSession`, `recoverPendingLocalSession`; renderer `unlock`, `restoreMountedSession` | Workflow tests; `rtk npm run test:mount:local` |
-| Cloud VFS/local-copy toggle, cache safety | `electron/mount-options.cjs`, `electron/vfs-cache.cjs`; main `ensureCryptRemoteTarget`, `rapsheet:set-storage-mode`; renderer `renderSettings` | Mount-option/cache/workflow tests; isolated mount |
-| Timer and transition flashes | main `startSessionCountdown`, `mountedSessionStatus`; renderer `sessionEndsAt`, `mountStatusEpochRef` | Workflow tests; hide/show runtime |
-| UI, styling, CSP, setup/settings/key manager | `src/renderer/main.jsx`, `src/renderer/styles.css`, `index.html`, `vite.config.js` | Verify; `rtk npm run test:renderer` (Playwright + Edge); actual window |
-| IPC and diagnostics | `electron/preload.cjs`; main `registerTrustedHandler`; `electron/diagnostics.cjs` | `tests/diagnostics.test.cjs`; [feedback loop](DIAGNOSTICS.md) |
-| Cloud latency, quota diagnosis | `electron/mount-options.cjs`; main `waitForVfsWrites`, `formatRapsheetError`; `scripts/benchmark-drive.cjs` | Read-only benchmark; opt-in `tests/cloud-mount.integration.cjs` (writes only a random test folder) |
-| Build, icons, installers | `package.json`, `scripts/check-project.cjs` (`--release` requires publisher OAuth; `--existing-accounts` is an explicit limited-update exception), `scripts/electron-builder-existing.cjs`, `scripts/vendor-deps.cjs`, `scripts/make-icons.cjs`, `scripts/installer.nsh`, `.github/workflows/ci.yml` | Verify; architecture-specific packaging only when requested; [OAuth/build limits](GOOGLE_OAUTH.md) |
-| Reset/uninstall/cleanup | `scripts/reset-state.cjs`, `scripts/remove-installed.cjs`, `scripts/clean.cjs` | Pending-session guards; no Drive deletion |
+## Change routing
 
-UI actions route `src/renderer/main.jsx -> electron/preload.cjs -> electron/main.cjs`; events reverse that route. The only Electron entry is `electron/main.cjs`, declared by `package.json`.
+| Behavior / search terms | Owning path and symbol | Immediate caller / consumer | Detail / verification |
+| --- | --- | --- | --- |
+| Startup, first run, tray, window, Start with Windows | `electron/main.cjs`: `hasLocalSetupReady`, `createWindow`, `createTray`, `installStartupShortcut` | `package.json.main`; renderer startup effect and `toggleStartup` | [Desktop](project-map/areas/desktop.md); workflow tests; isolated startup fixture |
+| Drive Manager, multi-account, select, rename, disconnect | `electron/profiles.cjs`: `removeProfile`; main `activateDriveProfile`, `disconnectDriveProfile` | Preload `profiles`; renderer `selectDrive`, `saveDriveName`, `disconnectAccount` | [Profiles](project-map/areas/vault.md#profiles-and-persistence); profile/workflow tests; second/last-Drive browser fixtures |
+| Google sign-in, reconnect, Advanced import, Use AtherCrypt | `electron/google-oauth.cjs`: `replaceAuthorization`; main `publisherGoogleClient`, `authorizeGoogleDrive`, `verifyGoogleDriveAuthorization` | Preload `googleOAuth`; renderer `updateGoogleConnection`, `renderSettings` | [OAuth](project-map/areas/vault.md#google-authorization); OAuth/workflow tests; live sign-in |
+| Google setup, restore, missing metadata | Main `connectGoogleDrive`, `prepareGoogleDriveSetup`, `readRemoteSetupMetadata`; `electron/remote-metadata.cjs` | Renderer `connectAndPrepareGoogleDrive`; main `syncRemoteSetupMetadataToLocal` | [Setup flow](project-map/flows.md#connect-and-prepare-a-drive); metadata/workflow tests |
+| Drive-folder rename, Rapsheet compatibility | `electron/drive-layout.cjs`: `planRootRename`; main `migrateLegacyRootFolder`, `ensureCanonicalDriveLayout` | Setup preparation and `mountGoogleDrive` after recovery | [Layout](project-map/areas/vault.md#metadata-and-drive-layout); layout/workflow tests; live folder-ID check |
+| Password, crypt remote, encryption | Main `setRapsheetKey`, `verifyRapsheetKey`, `ensureCryptRemote`, `encryptStorageWithRapsheetKey` | Renderer `saveSetupKey`, `encryptStorage`, `unlock`; preload `setup` | [Keys](project-map/areas/vault.md#password-and-usb-keys); workflow tests; isolated vault |
+| USB enrollment, detection, routing, portable unlock, revocation | Main `removableDriveRoots`, `usbDriveIdentity`, `installUsbKey`, `autoMountFromTrustedUsb`; profiles `profileForUsbPayload` | USB watcher; renderer `renderKeyManager`, `addUsbKeyFromManager`, `removeUsbKeyFromManager` | [USB flow](project-map/flows.md#usb-enrollment-and-automatic-unlock); profile/workflow tests; physical USB |
+| Unlock, mount, Explorer, lock, sync, crash recovery | Main `rapsheet:unlock`, `mountGoogleDrive`, `startFixedDriveMount`, `scheduleExplorerOpen`, `lockAndSyncSession`, `recoverPendingLocalSession` | Preload `unlock`, `lockSession`; renderer `unlock`, `restoreMountedSession`; timer/USB/system lock | [Mount flow](project-map/flows.md#unlock-mount-lock-and-recovery); workflow tests; `rtk npm run test:mount:local` |
+| Cloud VFS/local-copy toggle, dirty cache, queued uploads, quota | `electron/mount-options.cjs`: `vfsMountArgs`, `sessionStorageMode`; `electron/vfs-cache.cjs`: `assertVfsCacheClean`; main `waitForVfsWrites`, `formatRapsheetError` | Mount/recovery, OAuth and disconnect guards; renderer `changeStorageMode` | [Mount constraints](project-map/areas/vault.md#mount-sync-and-recovery); option/cache/workflow tests; opt-in cloud fixture |
+| Timer, hide/show, transition flashes | Main `startSessionCountdown`, `mountedSessionStatus`; renderer `sessionEndsAt`, `mountStatusEpochRef`, `unlockInFlightRef` | Backend timer; renderer events and visibility effect | [Renderer](project-map/areas/renderer.md); workflow/browser fixtures; actual window |
+| UI, styling, setup/settings/key manager, CSP | `src/renderer/main.jsx`: `App`, `renderSettings`, `renderDriveManager`, `renderKeyManager`; `src/renderer/styles.css`, `index.html` | `createWindow`; preload; `vite.config.js` | [Renderer](project-map/areas/renderer.md); build; `rtk npm run test:renderer` with Playwright/Edge |
+| IPC, trust boundary, diagnostics export | `electron/preload.cjs`; main `registerTrustedHandler`, `diagnosticReport`; `electron/diagnostics.cjs` | Renderer `rapsheetApi`, `reportRendererFailure`, `exportDiagnostics`; command wrappers | [Complete IPC catalog](project-map/areas/desktop.md#ipc-catalog); diagnostics/workflow tests |
+| Read-only cloud latency probes | `scripts/benchmark-drive.cjs`: `probe` | Active profile configuration and bundled rclone | [Tooling](project-map/areas/tooling.md); live credentials/network required |
+| Build, assets, installers, CI, existing-account update | `package.json`; `scripts/check-project.cjs`, `vendor-deps.cjs`, `make-icons.cjs`, `electron-builder-existing.cjs`, `installer.nsh`; `.github/workflows/ci.yml` | npm scripts; electron-builder; CI `validate` / `package` | [Build flow](project-map/flows.md#build-and-release); verify; packaging only when requested |
+| Reset, uninstall, purge, clean, legacy launchers | `scripts/reset-state.cjs`, `remove-installed.cjs`, `clean.cjs`; root batch/VBScript launchers | npm operations and Windows shortcuts | [Operations](project-map/areas/tooling.md#operations-and-launchers); pending-session/path guards; no Drive deletion |
+| Test selection and fixture prerequisites | `tests/` | `package.json.scripts`; CI validation | [Verification](project-map/areas/verification.md); distinguish unit/mock/local/live scope |
+| Navigation, guides, release evidence | `AGENTS.md`, `README.md`, `docs/`, `resources/installers/README.txt` | Contributors and agents | [Inventory](project-map/inventory.md); maintain routes, ownership, links, constraints, and checks |
 
-## Commands And Boundaries
+## Architecture and area index
 
-Run from the active checkout: `rtk npm run dev:local` rebuilds the UI and opens the source backend against real app data without Vite. `rtk npm run dev` enables hot reload. `rtk npm run verify` runs syntax, tests, invariants, and renderer build. Mount integration uses only a temporary local fixture. Tests/builds are not live OAuth/USB proof.
+`package.json.main` starts `electron/main.cjs`. `createWindow` loads Vite's `index.html` for hot reload or `dist/renderer/index.html` for local/packaged rendering. React calls `window.rapsheet` through preload; trusted main-process handlers own filesystem, OAuth, rclone, WinFsp, and Windows operations. Backend events return through preload subscriptions to React. Backend helpers are CommonJS; renderer/build configuration use ES modules.
 
-Do not edit generated/dependency output. Preserve `secure/`, both VFS caches, recovery markers, and credential files. Keep fixed-drive VFS full mode. Read [data boundaries](DATA_SAFETY.md) before persistence changes and [diagnostic evidence](DIAGNOSTICS.md) for fixture prerequisites and live-test gaps. Packaging/publishing require an explicit request. `rtk npm run dist:win:arm64:existing` builds the explicitly limited existing-account installer without enabling default new-account sign-in. Update affected routes and focused guides with code changes. Build/install evidence lives under `docs/releases/`.
+```text
+./                         package.json, lockfile, HTML/Vite config, instructions, launchers
+  .github/workflows/       Windows CI validation and conditional packaging
+  electron/                main entry, preload, backend helpers
+  src/renderer/            React interface and stylesheet
+  scripts/                 build/resource tools and explicit Windows operations
+  resources/               icon source, ARM64/x64 rclone, offline WinFsp
+  tests/                   helper/workflow tests and separate integration fixtures
+  docs/                    authoritative workflow, security and debugging guides
+    PROJECT_MAP.md         stable routing entry
+    project-map/           complete inventory and cross-area flows
+      areas/               desktop, vault, renderer, tooling, verification maps
+    releases/              historical build/install evidence
+  dist/, build/, release/  generated output; local publication exception in inventory
+  .rapsheet/               preserved legacy runtime state, not build output
+```
+
+| Area | Purpose / roots | Main relationships | Detail |
+| --- | --- | --- | --- |
+| Desktop | Main composition/lifecycle, preload, diagnostics in `electron/` | Renderer bridge; vault orchestration; Windows lifecycle and privacy-filtered reports | [Desktop](project-map/areas/desktop.md) |
+| Vault | Main vault functions and profiles/OAuth/layout/metadata/mount/cache helpers | Profile state, USB, Google Drive, rclone, WinFsp; desktop IPC registration | [Vault](project-map/areas/vault.md) |
+| Renderer | `src/renderer/`, `index.html`, `vite.config.js` | Preload methods/events; build output consumed by main | [Renderer](project-map/areas/renderer.md) |
+| Tooling and docs | Root manifests/launchers, `scripts/`, `resources/`, `.github/`, `docs/` | npm/CI; backend resources; authoritative workflow/security/release guides | [Tooling](project-map/areas/tooling.md) |
+| Verification | `tests/` | Helpers; VM main harness; mocked browser bridge; local or opt-in live mount | [Verification](project-map/areas/verification.md) |
+
+The [complete inventory](project-map/inventory.md) lists files and classified families. [Flows](project-map/flows.md) trace the execution boundaries. Supporting maps describe editing ownership; the skill requires no runtime directory moves.
+
+## Runtime and commands
+
+All commands run from the project root. Definitions and prerequisites are in [tooling](project-map/areas/tooling.md) and [verification](project-map/areas/verification.md).
+
+- `rtk npm run dev:local` builds the renderer and starts source Electron with `--local-renderer`; `rtk npm run dev` starts hot reload at loopback port 5288. Both use real app data. Close the installed instance first.
+- `rtk npm run verify` runs syntax checks, unit/workflow tests, project invariants, and renderer build. Browser/local mount/cloud fixtures are separate.
+- `rtk npm run test:renderer` needs built output, Playwright, and Edge or another configured channel. `rtk npm run test:mount:local` needs Windows, WinFsp, bundled rclone, and a free fixture drive letter.
+- Runtime switches: `RAPSHEET_TEST_MODE`, `--test-mode`, `--local-renderer`, `--hidden` / `--start-hidden`. Source-only OAuth override: `ATHERCRYPT_GOOGLE_CLIENT_FILE`. Fixture overrides: `ATHERCRYPT_PLAYWRIGHT_ROOT`, `ATHERCRYPT_TEST_BROWSER`. CI secret: `ATHERCRYPT_GOOGLE_CLIENT_JSON`. Area maps explain scope/precedence; never record values.
+- Writable data uses existing `%APPDATA%/Rapsheet`, otherwise `%APPDATA%/AtherCrypt`. `state/profiles.json` owns selection; legacy state stays at the state root, UUID profiles use `state/profiles/<id>/`. Preserve ciphertext, both plaintext VFS caches, credentials, and recovery markers. See [data safety](DATA_SAFETY.md).
+- Packaging requires [publisher OAuth](GOOGLE_OAUTH.md). `dist:win:arm64:existing` is an explicitly limited existing-account update. Source pushes do not publish installers or create GitHub releases. Historical evidence stays under `docs/releases/`.
+
+## Coverage and verification record
+
+Full mapping baseline: **2026-10-03**, source commit `e320dd0fe686dfd677e5e1e496ab521153ce5f88` on `main`; map changes use `codex/project-map-coverage`. Starting tree was clean and matched `origin/main`. New map files and the identified ignored local publication document are included in the inventory.
+
+Coverage is complete for accessible first-party inventory. Manifests, registration, implementation boundaries and immediate consumers, test harnesses, scripts, configuration, authoritative docs, and asset consumers were inspected. Ignored roots were checked by metadata/generator; dependency/vendor internals and runtime/credential contents were not inspected. No nested repository or linked first-party source directory was found in inspected scope. See [counts and exclusions](project-map/inventory.md#coverage-accounting).
+
+`rtk npm run verify` passed on 2026-10-03: 60 tests, syntax/project checks, renderer build. [Verification](project-map/areas/verification.md#review-record) records map checks and unexecuted integration scope. Live Google OAuth/quota, physical USB identity, Explorer, and installed-package behavior remain outside this pass. Update affected entries with each change; an incremental review must not advance the full-baseline date.

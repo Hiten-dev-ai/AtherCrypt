@@ -43,6 +43,8 @@ Legacy top-level Drive folders are recognized and copied into this layout withou
 
 ## Development
 
+Start project changes at the [project map](docs/PROJECT_MAP.md). Its [file inventory](docs/project-map/inventory.md), [area maps](docs/PROJECT_MAP.md#architecture-and-area-index), and [execution flows](docs/project-map/flows.md) identify responsible code, immediate consumers, data boundaries, and verification. Follow [AGENTS.md](AGENTS.md); update affected navigation and focused guides in the same change.
+
 ### Diagnostics
 
 Use **Settings -> Export diagnostics** after a failure. The JSON report contains operation timings, failure codes, mount state, and the running source/installed build fingerprint. Error references match the recorded operation. Reports exclude passwords, tokens, file names, file contents, and raw command output. Local logs rotate under the app-data `diagnostics` folder, separate from vault data. See [diagnostic checks and current test gaps](docs/DIAGNOSTICS.md).
