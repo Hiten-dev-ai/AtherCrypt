@@ -39,6 +39,9 @@ const startHidden = isHiddenLaunch(process.argv);
 let mountProcess = null;
 let mountedDrive = null;
 let mainWindow = null;
+let mainWindowPainted = false;
+let mainRendererReady = false;
+let mainWindowShowRequested = !startHidden;
 let tray = null;
 let isQuitting = false;
 let quitAfterUnmount = false;
@@ -2746,9 +2749,11 @@ async function installWinFsp() {
 }
 
 function showMainWindow() {
-  if (!mainWindow) return;
+  mainWindowShowRequested = true;
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindowPainted || !mainRendererReady) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
+  mainWindow.webContents.invalidate();
   mainWindow.focus();
 }
 
@@ -2786,6 +2791,7 @@ function scheduleExplorerOpen(drive) {
 }
 
 function hideMainWindowToTray() {
+  mainWindowShowRequested = false;
   if (!mainWindow) return;
   mainWindow.hide();
 }
@@ -3556,6 +3562,8 @@ function diagnosticReport() {
 }
 
 function createWindow() {
+  mainWindowPainted = false;
+  mainRendererReady = false;
   const initialSetupState = hasLocalSetupReady() ? "complete" : "incomplete";
   const win = new BrowserWindow({
     width: 560,
@@ -3570,7 +3578,7 @@ function createWindow() {
     title: "AtherCrypt",
     icon: appIcon(),
     frame: false,
-    show: !startHidden,
+    show: false,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -3585,6 +3593,11 @@ function createWindow() {
     },
   });
   mainWindow = win;
+  win.once("ready-to-show", () => {
+    if (mainWindow !== win) return;
+    mainWindowPainted = true;
+    if (mainWindowShowRequested && mainRendererReady) showMainWindow();
+  });
   try {
     const iconImg = appIcon();
     if (!iconImg.isEmpty()) win.setIcon(iconImg);
@@ -3654,6 +3667,10 @@ app.whenReady().then(() => {
     if (code === "renderer-ready") {
       if (!rendererReadyReported) diagnostics?.record("renderer-ready");
       rendererReadyReported = true;
+      if (!mainRendererReady) {
+        mainRendererReady = true;
+        if (mainWindowShowRequested && mainWindowPainted) showMainWindow();
+      }
       return { ok: true };
     }
     if (!["renderer-error", "renderer-rejection", "csp-script", "csp-style", "csp-connect"].includes(code)) return { ok: false };

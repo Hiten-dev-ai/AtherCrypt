@@ -1,6 +1,6 @@
 {
   "name": "athercrypt",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "AtherCrypt mounts encrypted Google Drive-backed workspaces with optional USB unlock.",
   "main": "electron/main.cjs",
   "scripts": {
@@ -24,6 +24,7 @@
     "test": "node --test tests/*.test.cjs",
     "test:mount:local": "node tests/local-mount.integration.cjs",
     "test:renderer": "node tests/renderer.integration.cjs",
+    "test:startup": "node tests/electron-startup.integration.cjs",
     "remove:installed": "node scripts/remove-installed.cjs",
     "remove:installed:purge": "node scripts/remove-installed.cjs --purge-data",
     "reset:state": "node scripts/reset-state.cjs",

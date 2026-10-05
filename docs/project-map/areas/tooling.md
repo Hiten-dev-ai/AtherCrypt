@@ -8,7 +8,7 @@ Individual file roles are in [root/configuration](../inventory.md#root-configura
 
 ## Build and CI
 
-`package.json` defines a private version-0.1.4 application, `electron/main.cjs` as the only main entry, renderer/build dependencies, and Windows NSIS packaging. `package-lock.json` owns locked resolution for `npm ci`. There is no configured TypeScript checker or ESLint; `lint` is Node syntax checking for the listed backend/scripts. JSX compilation occurs in Vite.
+`package.json` defines a private version-0.1.5 application, `electron/main.cjs` as the only main entry, renderer/build dependencies, and Windows NSIS packaging. `package-lock.json` owns locked resolution for `npm ci`. There is no configured TypeScript checker or ESLint; `lint` is Node syntax checking for the listed backend/scripts. JSX compilation occurs in Vite.
 
 `scripts/check-project.cjs` checks entry point, product name, preserved app ID `com.rapsheet.app`, matching package/lockfile versions, required resources/files, full-cache/fixed-drive flags, removable classification, external CSS/native progress, and uninstall data preservation. `--release` requires valid publisher Desktop OAuth; `--existing-accounts` permits absent publisher input but validates any present file. Normal verify does not require credentials.
 
@@ -26,7 +26,7 @@ Run from repository root; prefix npm commands with `rtk` under host instructions
 | `dev:local` | Renderer build, then `electron . --local-renderer` | Current source with real app data |
 | `build`, `preview` | Vite build / preview | Produces or serves `dist/renderer` |
 | `lint`, `test`, `check:project`, `verify` | Syntax, Node tests, invariants; verify chains those plus build | No browser or mount integration in verify |
-| `test:mount:local`, `test:renderer` | Integration harnesses | See [fixture prerequisites](verification.md#integration-boundaries) |
+| `test:mount:local`, `test:renderer`, `test:startup` | Integration harnesses | See [fixture prerequisites](verification.md#integration-boundaries) |
 | `vendor:deps` | `scripts/vendor-deps.cjs` | Network only for missing/unusable binaries; vendored resource writes |
 | `build:icons` | `scripts/make-icons.cjs` | Supplied PNG/dependencies; writes `build/icon.ico` |
 | `dist:win:prepare` | Release gate, vendoring, renderer, ICO | Publisher client required |
@@ -64,11 +64,11 @@ Publisher `resources/oauth/google-client.json` is ignored and absent in the base
 | [DATA_SAFETY.md](../../DATA_SAFETY.md) | Persistence/recovery/cache/key/account-removal boundaries; update with vault semantics |
 | [DIAGNOSTICS.md](../../DIAGNOSTICS.md) | Debug loop, privacy, fixture prerequisites and dated validation evidence |
 | [GOOGLE_OAUTH.md](../../GOOGLE_OAUTH.md) | Publisher setup, native auth, release/CI gates and external guidance |
-| [v0.1.1 notes](../../RELEASE_NOTES_0.1.1.md), [v0.1.2](../../releases/v0.1.2.md), [v0.1.3](../../releases/v0.1.3.md), [v0.1.4](../../releases/v0.1.4.md) | Dated build/install evidence; statements are not automatically current test outcomes |
+| [v0.1.1 notes](../../RELEASE_NOTES_0.1.1.md), [v0.1.2](../../releases/v0.1.2.md), [v0.1.3](../../releases/v0.1.3.md), [v0.1.4](../../releases/v0.1.4.md), [v0.1.5](../../releases/v0.1.5.md) | Dated build/install evidence; statements are not automatically current test outcomes |
 | [Project map](../../PROJECT_MAP.md), [inventory](../inventory.md), [flows](../flows.md), linked area maps | Current navigation, individual file ownership, caller/contracts, checks and coverage |
 
 Ignored local `release/release-notes-0.1.2.md` is a publication copy inspected during inventory; authoritative tracked notes remain under docs. Generated outputs/dependencies/runtime stores are [classified explicitly](../inventory.md#classified-families-and-boundaries). Keep existing focused guides and external links instead of copying their full contents into maps.
 
 ## Verification and uncertainty
 
-`verify` passed this refresh. Build/CI/script definitions were inspected; no installer was built, no vendor download/reset/uninstall performed, and no release/tag was created. Standard packaging still requires absent publisher configuration; existing-account mode has its documented capability limit. [Verification](verification.md) separates current outcomes from historical/live evidence.
+The full mapping baseline on 2026-10-03 inspected build/CI/script definitions without building or installing a package, downloading vendor files, resetting or uninstalling. The 2026-10-05 incremental 0.1.5 review passed `verify`, renderer/startup fixtures, ARM64 existing-account packaging, source/package parity and local installation/display checks; see [0.1.5 evidence](../../releases/v0.1.5.md). No release/tag was created. Standard packaging still requires absent publisher configuration; existing-account mode has its documented capability limit. [Verification](verification.md) separates current outcomes from historical/live evidence.

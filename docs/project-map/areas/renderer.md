@@ -17,7 +17,7 @@ The renderer has no Node/filesystem authority. `rapsheetApi` consumes the preloa
 
 | UI behavior | Exact action/state/render identifiers | Backend boundary / consumer |
 | --- | --- | --- |
-| Startup/restore | Initial setup hint; startup effect; `refreshProfiles`, `restoreMountedSession`, `refreshSetupStatus`, `refreshUsbKeyStatus`, `ready` | Profile/mount/setup getters; reports renderer-ready after initialization |
+| Startup/restore | Initial setup hint; startup effect; `refreshProfiles`, `restoreMountedSession`, `refreshSetupStatus`, `refreshUsbKeyStatus`, `ready` | Profile/mount/setup getters; effect reports renderer-ready after React commits initialized UI; main first-paint gate |
 | Drive Manager | `openDriveManager`, `selectDrive`, `createDrive`, `saveDriveName`, `disconnectAccount`, `renderDriveManager` | Preload `profiles`; onChanged refresh; explicit disconnect confirmation |
 | Setup/key/encryption | `connectAndPrepareGoogleDrive`, `saveSetupKey`, `encryptStorage`, `completeSelectedDriveSetup`, `continueSetup`, `addAnotherDriveFromSetup` | Preload setup operations; profiles.finishOnboarding |
 | Startup option | `toggleStartup`, `startupPending` | setup.setStartupEnabled; global preference |

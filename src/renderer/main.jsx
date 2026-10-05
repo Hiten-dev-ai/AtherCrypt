@@ -284,6 +284,10 @@ function App() {
     }
   }, [settingsOpen]);
 
+  useEffect(() => {
+    if (ready) reportRendererFailure("renderer-ready");
+  }, [ready]);
+
   async function refreshProfiles() {
     const status = await rapsheetApi.profiles.list();
     if (status?.ok) {
@@ -368,7 +372,6 @@ function App() {
         setResult({ kind: "error", message: "Could not load app state. Reopen AtherCrypt or export diagnostics." });
       } finally {
         setReady(true);
-        reportRendererFailure("renderer-ready");
       }
     })();
   }, []);

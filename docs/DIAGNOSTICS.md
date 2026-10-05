@@ -11,7 +11,7 @@ Find report/IPC owners in the [desktop area map](project-map/areas/desktop.md#di
 
 `electron/diagnostics.cjs` owns the allow-listed report schema, failure classification, bounded logs, and export sanitization. `registerTrustedHandler`, `runRclone`, and `setMountState` in `electron/main.cjs` record backend activity. `electron/preload.cjs` exposes only export and fixed renderer-failure codes. `src/renderer/main.jsx` reports renderer errors and CSP violations without forwarding messages or form values.
 
-`renderer-ready` follows React startup state initialization; `renderer-loaded` alone confirms only the browser document loaded. Slow or failed Windows helper commands record a known command name and timing, never command arguments or output.
+`renderer-ready` follows React committing initialized startup UI; `renderer-loaded` alone confirms only the browser document loaded. The desktop waits for both `renderer-ready` and Electron `ready-to-show` before honoring a queued manual open. Slow or failed Windows helper commands record a known command name and timing, never command arguments or output.
 
 ## Privacy And Storage
 
@@ -68,3 +68,9 @@ Installation exited 0, executable version is 0.1.3.0, and the installed archive 
 Version 0.1.4 replaces user JSON import with **Use my key**, **Client key** and masked **Secret**, using the same staged reauthorization in both storage modes. `google-oauth:use-custom` is a fixed diagnostic operation; credential arguments are never logged. Hidden second-instance launches no longer foreground the app; startup refreshes minimized shortcuts and retires duplicate current/legacy Run entries.
 
 65 unit/workflow tests, syntax/project checks, build and rendered Edge fixtures passed. Fixtures include both-mode personal-key submission/reconnect, partial fields, masking/clearing, interactive Cancel, 560x320 bounds and overlap checks without renderer/CSP failures. ARM64 package and installation checks preserved all 145 state files. Full evidence and remaining live-service limits are in [0.1.4 upgrade record](releases/v0.1.4.md). No GitHub release/tag is part of this update.
+
+## 2026-10-05 First-open display fix
+
+The reported black window occurred most often on first opening after Windows startup. A delayed local document reproduced a dark window before controls rendered; existing diagnostics showed loaded/ready without renderer failure events. No corrupt vault state or persistent GPU failure was established. Version 0.1.5 waits for committed React UI and Electron first paint, queues manual opens during initialization, and requests a full repaint on tray reopen without reloading or clearing state.
+
+70 unit/workflow tests, syntax/invariants/build, Edge renderer fixtures and the real-Electron isolated startup fixture passed. The fixture checked delayed manual/hidden startup and 16 reopen frames while retaining an unsaved settings draft. ARM64 packaging, in-place installation and actual installed manual/hidden launch checks passed, including 16 further painted reopens. All 168 state files and the existing flushed pending-sync record remained unchanged. See [0.1.5 verification evidence](releases/v0.1.5.md) for checksums, scope and untested reboot/live-service boundaries. No GitHub release/tag is part of this update.

@@ -25,9 +25,23 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
     security: {},
   };
   const electron = {
+    BrowserWindow: class extends EventEmitter {
+      constructor(options) {
+        super(); this.options = options; this.visible = options.show; this.minimized = false;
+        this.webContents = new EventEmitter();
+        this.webContents.setWindowOpenHandler = () => {};
+        this.webContents.invalidate = () => calls.push("repaint");
+        electron.window = this;
+      }
+      setIcon() {} loadFile() { return Promise.resolve(); } loadURL() { return Promise.resolve(); }
+      isDestroyed() { return false; } isMinimized() { return this.minimized; }
+      restore() { this.minimized = false; } show() { this.visible = true; calls.push("show"); }
+      focus() { calls.push("focus"); } hide() { this.visible = false; calls.push("hide"); }
+    },
     app: {
       isPackaged: packaged,
       getPath: () => temp,
+      getAppPath: () => path.dirname(mainPath),
       setPath() {}, setName() {}, on(event, callback) { appEvents.set(event, callback); }, quit() {}, setAppUserModelId() {},
       setLoginItemSettings(options) { calls.push(options); },
       getVersion: () => "test",
@@ -51,7 +65,7 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
   });
   vm.runInContext(source, context, { filename: mainPath });
   vm.runInContext(`
-    globalThis.__real = { loadDeviceConfig, mountGoogleDrive, lockAndSyncSession, recoverPendingLocalSession, ensureCryptRemote };
+    globalThis.__real = { createWindow, loadDeviceConfig, mountGoogleDrive, lockAndSyncSession, recoverPendingLocalSession, ensureCryptRemote };
     ensureDeviceLayout = () => {};
     loadDeviceConfig = () => __config;
     createTray = createWindow = startTrustedUsbWatcher = () => {};
@@ -84,8 +98,46 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
     vm.runInContext("clearSessionCountdown()", context);
     fs.rmSync(temp, { recursive: true, force: true });
   });
-  return { handlers, calls, appEvents, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
+  return { handlers, calls, appEvents, electron, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
 }
+
+for (const hidden of [false, true]) {
+  for (const paintFirst of [false, true]) {
+    test(`${hidden ? "hidden" : "manual"} startup waits for both React readiness and first paint (${paintFirst ? "paint" : "React"} first)`, async (t) => {
+      const app = harness(t, { packaged: true, argv: hidden ? ["--hidden"] : [] });
+      vm.runInContext("appIcon = () => ({ isEmpty: () => true }); __real.createWindow()", app.context);
+      const window = app.electron.window;
+      assert.equal(window.visible, false, "Window appeared before its renderer painted");
+      if (paintFirst) window.emit("ready-to-show");
+      else await app.invoke("diagnostics:renderer-event", "renderer-ready");
+      assert.equal(window.visible, false, "Only one readiness signal exposed the window");
+      if (paintFirst) await app.invoke("diagnostics:renderer-event", "renderer-ready");
+      else window.emit("ready-to-show");
+      assert.equal(window.visible, !hidden);
+      if (!hidden) assert.deepEqual(app.calls, ["show", "repaint", "focus"]);
+      if (hidden) {
+        app.appEvents.get("second-instance")({}, ["AtherCrypt.exe", "--hidden"]);
+        assert.equal(window.visible, false);
+        app.appEvents.get("second-instance")({}, ["AtherCrypt.exe"]);
+        assert.equal(window.visible, true);
+        assert.deepEqual(app.calls, ["show", "repaint", "focus"]);
+      }
+    });
+  }
+}
+
+test("manual open during hidden startup queues until ready, and hiding cancels the request", async (t) => {
+  const app = harness(t, { packaged: true, argv: ["--hidden"] });
+  vm.runInContext("appIcon = () => ({ isEmpty: () => true }); __real.createWindow(); showMainWindow()", app.context);
+  assert.equal(app.electron.window.visible, false);
+  vm.runInContext("hideMainWindowToTray()", app.context);
+  app.electron.window.emit("ready-to-show");
+  await app.invoke("diagnostics:renderer-event", "renderer-ready");
+  assert.equal(app.electron.window.visible, false);
+  vm.runInContext("showMainWindow(); hideMainWindowToTray(); showMainWindow()", app.context);
+  assert.equal(app.electron.window.visible, true);
+  assert.equal(app.calls.filter(call => call === "repaint").length, 2);
+});
 
 test("startup duplicate instances stay hidden while manual launches show the window", (t) => {
   const app = harness(t, { argv: ["AtherCrypt.exe", "--hidden"] });

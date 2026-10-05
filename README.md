@@ -16,7 +16,7 @@ In **Settings**, turn **Cloud VFS** on for on-demand encrypted Drive access, or 
 
 Cloud VFS coalesces closed-file saves for two seconds, caps API request bursts, and limits connection/inactivity retries. Lock makes queued closed files eligible for upload immediately, then verifies the cache is clean before dismounting. Directory creation, uncached reads, and remote renames still require Google responses; this is not an offline local disk. Google API quota failures are reported separately from encryption/password failures. To use your own Google Desktop app credentials, open **Settings > Google Connection**, enable **Use my key**, enter **Client key** and **Secret**, then **Sign in with Google**. No JSON file is needed; this works in both Local Copy and Cloud VFS. Leave the switch off to use the app's publisher key when configured. Existing connections are preserved until successful same-vault authorization. Unlock still uses your vault password or registered USB key. See [Google configuration](docs/GOOGLE_OAUTH.md) and [measured diagnostics](docs/DIAGNOSTICS.md). Throttling and changing client IDs cannot bypass an exhausted project quota.
 
-**Start with Windows** launches minimized to the tray. Hidden duplicate startup launches keep it there; opening the app manually brings up its window.
+**Start with Windows** launches minimized to the tray. Hidden duplicate startup launches keep it there; opening the app manually brings up its window after React and the first frame are ready. Reopening requests a repaint while preserving UI state.
 
 ## Storage
 
@@ -69,10 +69,10 @@ The source icon is `resources/icons/rapsheet-icon.png`; `npm run build:icons` co
 Publisher client configuration is required before packaging; see [Google OAuth](docs/GOOGLE_OAUTH.md). Then build both Windows installers with `npm run dist:win:all`:
 
 ```text
-release\AtherCrypt-Setup-0.1.4-arm64.exe
-release\AtherCrypt-Setup-0.1.4-x64.exe
+release\AtherCrypt-Setup-0.1.5-arm64.exe
+release\AtherCrypt-Setup-0.1.5-x64.exe
 ```
 
-Until publisher OAuth is configured, an explicitly limited ARM64 update is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.4-arm64-existing-accounts.exe`. This update preserves existing connections. New accounts can use **Use my key** with their own Desktop OAuth client; default sign-in requires publisher configuration. Standard installers remain blocked without a valid publisher client. See the [0.1.4 upgrade record](docs/releases/v0.1.4.md).
+Until publisher OAuth is configured, an explicitly limited ARM64 update is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.5-arm64-existing-accounts.exe`. This update preserves existing connections. New accounts can use **Use my key** with their own Desktop OAuth client; default sign-in requires publisher configuration. Standard installers remain blocked without a valid publisher client. See the [0.1.5 upgrade record](docs/releases/v0.1.5.md).
 
 The installers bundle matching ARM64/x64 rclone binaries and WinFsp. `npm run verify` runs syntax checks, unit tests, project invariants, and the renderer build. See [the project map](docs/PROJECT_MAP.md) for change routing and data boundaries.
