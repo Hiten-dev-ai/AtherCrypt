@@ -69,10 +69,10 @@ The source icon is `resources/icons/rapsheet-icon.png`; `npm run build:icons` co
 Publisher client configuration is required before packaging; see [Google OAuth](docs/GOOGLE_OAUTH.md). Then build both Windows installers with `npm run dist:win:all`:
 
 ```text
-release\AtherCrypt-Setup-0.1.5-arm64.exe
-release\AtherCrypt-Setup-0.1.5-x64.exe
+release\AtherCrypt-Setup-0.1.6-arm64.exe
+release\AtherCrypt-Setup-0.1.6-x64.exe
 ```
 
-Until publisher OAuth is configured, an explicitly limited ARM64 update is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.5-arm64-existing-accounts.exe`. This update preserves existing connections. New accounts can use **Use my key** with their own Desktop OAuth client; default sign-in requires publisher configuration. Standard installers remain blocked without a valid publisher client. See the [0.1.5 upgrade record](docs/releases/v0.1.5.md).
+Until publisher OAuth is configured, an explicitly limited ARM64 update is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.6-arm64-existing-accounts.exe`. This update preserves existing connections. New accounts can use **Use my key** with their own Desktop OAuth client; default sign-in requires publisher configuration. Standard installers remain blocked without a valid publisher client. See the [0.1.6 upgrade record](docs/releases/v0.1.6.md).
 
 The installers bundle matching ARM64/x64 rclone binaries and WinFsp. `npm run verify` runs syntax checks, unit tests, project invariants, and the renderer build. See [the project map](docs/PROJECT_MAP.md) for change routing and data boundaries.

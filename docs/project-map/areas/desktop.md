@@ -14,7 +14,7 @@ Main also implements domain operations documented in [vault](vault.md). UI behav
 
 ## Initialization and lifecycle
 
-Main chooses existing legacy app-data root before fresh AtherCrypt state, sets Electron user/session data paths, and requests a single-instance lock. Only the lock holder creates diagnostics and runs ready-time initialization. `isHiddenLaunch` recognizes `--hidden` / `--start-hidden` in initial and second-instance arguments. Hidden startup duplicates leave the window alone; manual second instances show it.
+Before Electron is ready, Windows main calls `app.disableHardwareAcceleration` to select software rendering for the small UI, including hidden login startup. Main chooses existing legacy app-data root before fresh AtherCrypt state, sets Electron user/session data paths, and requests a single-instance lock. Only the lock holder creates diagnostics and runs ready-time initialization. `isHiddenLaunch` recognizes `--hidden` / `--start-hidden` in initial and second-instance arguments. Hidden startup duplicates leave the window alone; manual second instances show it.
 
 `app.whenReady` denies web permissions, loads/validates the catalog, selects its active profile, normalizes device layout, restores the global startup shortcut, creates the tray, registers trusted IPC, then creates the window and USB watcher. Catalog/config errors show a startup error and quit without replacing unreadable data. Renderer startup restores profiles/mount/setup state before reporting `renderer-ready`.
 

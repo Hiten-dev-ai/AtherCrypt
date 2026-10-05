@@ -6,6 +6,8 @@ const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const net = require("node:net");
 const { fileURLToPath } = require("node:url");
+// Use software rendering for the small Windows UI, including hidden login startup.
+if (process.platform === "win32") app.disableHardwareAcceleration();
 const {
   LEGACY_PROFILE_ID,
   profileDirectory,

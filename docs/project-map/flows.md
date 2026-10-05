@@ -6,12 +6,12 @@ Every chain names the current responsible path and symbol. Backend functions bel
 
 ## Startup and renderer initialization
 
-1. `package.json.main` starts main; top-level initialization chooses legacy/fresh user data, applies runtime flags, requests the single-instance lock and creates diagnostics for the lock holder.
+1. `package.json.main` starts main; before readiness, Windows calls `app.disableHardwareAcceleration` for software rendering. Top-level initialization chooses legacy/fresh user data, applies runtime flags, requests the single-instance lock and creates diagnostics for the lock holder.
 2. `app.whenReady` denies permissions, calls profiles `loadCatalog`, selects `activeProfileId`, calls `ensureDeviceLayout`, restores startup preference, creates tray, registers IPC, creates window and starts USB watcher. Invalid catalog/device state shows an error and quits.
 3. `createWindow` starts hidden, supplies preload and initial-setup hint, loads Vite loopback or built `dist/renderer/index.html`, and enforces sandbox/navigation. `isHiddenLaunch` suppresses display requests from duplicate hidden launches. Startup registration refreshes the minimized shortcut and removes duplicate current/legacy Run entries.
 4. HTML starts React `App`; startup effect calls `refreshProfiles`, `restoreMountedSession`, `refreshSetupStatus` and optional USB refresh, then sets ready. A ready effect reports renderer-ready after React commits. Main tracks both this signal and ready-to-show first paint before honoring manual display requests. Reopening invalidates the frame without navigation/state reset. Main-loaded, React-ready and first paint are distinct boundaries.
 
-Owners: [desktop](areas/desktop.md), [renderer](areas/renderer.md). Checks: syntax/project/build, VM workflow and browser fixtures.
+Owners: [desktop](areas/desktop.md), [renderer](areas/renderer.md). Checks: syntax/project/build, VM workflow, browser fixtures and `test:startup` for real compositor selection/paint. Warm fixtures do not prove post-reboot recovery.
 
 ## Connect and prepare a Drive
 

@@ -16,6 +16,7 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
   const handlers = new Map();
   const calls = [];
   const appEvents = new Map();
+  const startupCalls = [];
   let ready;
   const config = {
     startupEnabled: false,
@@ -44,9 +45,10 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
       getAppPath: () => path.dirname(mainPath),
       setPath() {}, setName() {}, on(event, callback) { appEvents.set(event, callback); }, quit() {}, setAppUserModelId() {},
       setLoginItemSettings(options) { calls.push(options); },
+      disableHardwareAcceleration() { startupCalls.push("disable-hardware-acceleration"); },
       getVersion: () => "test",
       requestSingleInstanceLock: () => true,
-      whenReady: () => ({ then(callback) { ready = callback; } }),
+      whenReady: () => { startupCalls.push("when-ready"); return { then(callback) { ready = callback; } }; },
     },
     ipcMain: { handle(channel, callback) { handlers.set(channel, callback); } },
     session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
@@ -98,8 +100,14 @@ function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], pac
     vm.runInContext("clearSessionCountdown()", context);
     fs.rmSync(temp, { recursive: true, force: true });
   });
-  return { handlers, calls, appEvents, electron, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
+  return { handlers, calls, startupCalls, appEvents, electron, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
 }
+
+test("Windows selects software rendering before Electron initializes", (t) => {
+  const app = harness(t);
+  assert.deepEqual(app.startupCalls, process.platform === "win32"
+    ? ["disable-hardware-acceleration", "when-ready"] : ["when-ready"]);
+});
 
 for (const hidden of [false, true]) {
   for (const paintFirst of [false, true]) {

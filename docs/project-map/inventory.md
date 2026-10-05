@@ -70,7 +70,7 @@ Paths are repository-relative. Reviewed 2026-10-03 against Git tracked/non-ignor
 | `tests/local-mount.integration.cjs` | First-party integration fixture | Temporary encrypted local mount, RC auth, open writer and file operations | [verification](areas/verification.md#integration-boundaries) | main; both option sets with local backend |
 | `tests/cloud-mount.integration.cjs` | First-party live integration fixture | Random cloud folder, timings/write proof and preserved failure cache | [verification](areas/verification.md#integration-boundaries) | measure; opt-in selected real profile |
 | `tests/renderer.integration.cjs` | First-party browser fixture | Mocked bridge, 560x320 bounds, setup/removal/timer/transition/CSP | [verification](areas/verification.md#integration-boundaries) | fixture; capture; main; Playwright/Edge |
-| `tests/electron-startup.integration.cjs` | First-party Electron fixture | Isolated app data, delayed load visibility, 16 reopen frame checks and UI preservation | [verification](areas/verification.md#integration-boundaries) | run; real main/preload/renderer via Playwright Electron |
+| `tests/electron-startup.integration.cjs` | First-party Electron fixture | Isolated app data, Windows software-compositor status, delayed load visibility, 16 reopen frame checks and UI preservation | [verification](areas/verification.md#integration-boundaries) | run; real main/preload/renderer via Playwright Electron |
 
 ## Documentation and navigation
 
@@ -85,6 +85,7 @@ Paths are repository-relative. Reviewed 2026-10-03 against Git tracked/non-ignor
 | `docs/releases/v0.1.3.md` | First-party historical documentation | Limited existing-account ARM64 build/installation and limits | [tooling](areas/tooling.md#documentation-ownership) | Historical evidence |
 | `docs/releases/v0.1.4.md` | First-party upgrade documentation | Hidden startup/personal-key changes, ARM64 build/install evidence and limits | [tooling](areas/tooling.md#documentation-ownership) | Dated verification |
 | `docs/releases/v0.1.5.md` | First-party upgrade documentation | Blank startup frame fix, real Electron proof and ARM64 reinstall evidence | [tooling](areas/tooling.md#documentation-ownership) | Dated verification |
+| `docs/releases/v0.1.6.md` | First-party upgrade documentation | Persistent post-reboot report, software rendering mitigation and ARM64 reinstall evidence | [tooling](areas/tooling.md#documentation-ownership) | Dated verification and unresolved reboot check |
 | `docs/project-map/inventory.md` | First-party documentation | Individual paths and classified families | [tooling](areas/tooling.md#documentation-ownership) | Map coverage reconciliation |
 | `docs/project-map/flows.md` | First-party documentation | Cross-area startup/user/recovery/build chains | [tooling](areas/tooling.md#documentation-ownership) | Behavior tracing |
 | `docs/project-map/areas/desktop.md` | First-party documentation | Lifecycle, IPC/event catalog and diagnostic ownership | [tooling](areas/tooling.md#documentation-ownership) | Desktop editing boundary |
@@ -124,3 +125,5 @@ Root dotfiles, source, tests, scripts, docs, automation and resource paths were 
 2026-10-05 incremental update adds `docs/releases/v0.1.4.md`: **62 tracked/non-ignored paths**, **59 first-party files** and **3 vendor binaries**; with the optional publication document, **63 inventory entries**. Startup, OAuth/IPC, settings, tests and affected guides were reviewed. Generated ARM64 packages and installed state checks are described in the upgrade record; unrelated source retains baseline coverage.
 
 0.1.5 adds the Electron startup fixture and upgrade record: **64 tracked/non-ignored files**, **61 first-party files** and **3 vendor binaries**; **65 inventory entries** including the optional publication document. Review scope is display/readiness, immediate tests/build and related guides; source ownership did not move.
+
+0.1.6 adds the follow-up upgrade record: **65 tracked/non-ignored files**, **62 first-party files** and **3 vendor binaries**; **66 inventory entries** including the optional publication document. Scope is Windows software rendering, startup tests and affected build/guides; no source ownership moved or full baseline was refreshed.

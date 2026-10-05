@@ -34,6 +34,15 @@ async function run(hidden) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.name));
     await page.getByRole("button", { name: "CONNECT GOOGLE DRIVE", exact: true }).waitFor();
+    const graphics = await app.evaluate(async ({ app }) => {
+      await app.getGPUInfo("basic");
+      return { accelerated: app.isHardwareAccelerationEnabled(), compositing: app.getGPUFeatureStatus().gpu_compositing };
+    });
+    console.log(`Graphics: ${JSON.stringify(graphics)}`);
+    if (process.platform === "win32") {
+      assert.equal(graphics.accelerated, false, "Windows UI still depends on hardware acceleration");
+      assert.equal(graphics.compositing, "disabled_software", "Windows compositor did not select software rendering");
+    }
     assert.equal(await app.evaluate(() => globalThis.__startupProbe.beforeLoad), false, "Window showed the delayed blank document");
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), !hidden);
     if (hidden) {
