@@ -31,7 +31,7 @@ Source precedence: `ATHERCRYPT_GOOGLE_CLIENT_FILE` override, otherwise `resource
 
 `connectGoogleDrive` reuses a valid existing remote or calls publisher authorization. `authorizeGoogleDrive` checks both caches, then `replaceAuthorization` stages a separate config. Main writes client/scope options into staging, starts native rclone browser reconnect, verifies a returned token and Drive access, and checks the existing vault fingerprint. Only successful verification replaces working credentials. Cancellation/timeout/wrong vault/network failure preserves the old config. Normal cleanup removes staging; crash remnants remain sensitive.
 
-Reconnection uses an existing explicit custom client, otherwise publisher; Advanced import and Use AtherCrypt choose their respective clients. Missing publisher configuration blocks default new sign-in, not existing credential use. Publisher input was absent in the reviewed checkout; no live OAuth/quota test was run. [GOOGLE_OAUTH.md](../../GOOGLE_OAUTH.md) owns setup/distribution requirements and external links.
+Reconnection uses an existing explicit custom client, otherwise publisher. `google-oauth:use-custom` accepts trimmed Client key/Secret fields and validates them through `desktopClient` before authentication; `google-oauth:use-publisher` explicitly chooses publisher credentials. Both storage modes use the same per-profile staged flow. Missing publisher configuration blocks default new sign-in, not existing credential use or personal-key sign-in. Publisher input remains absent; no live OAuth/quota test was run. [GOOGLE_OAUTH.md](../../GOOGLE_OAUTH.md) owns setup/distribution requirements and external links.
 
 ## Metadata and Drive layout
 

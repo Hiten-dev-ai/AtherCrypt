@@ -1228,7 +1228,19 @@ select:focus-visible {
 }
 
 .google-panel {
-  grid-template-rows: 30px minmax(0, 1fr) 48px;
+  grid-template-rows: 30px minmax(0, 1fr) 32px;
+}
+
+.google-panel .settings-body {
+  gap: 4px;
+}
+
+.google-panel.settings-panel .toggle-row {
+  min-height: 22px;
+}
+
+.google-panel .google-client-fields input {
+  height: 30px;
 }
 
 .google-connection-status {
@@ -1251,22 +1263,21 @@ select:focus-visible {
   font-size: 10px;
 }
 
-.google-advanced summary {
-  color: #9be13d;
-  font-size: 12px;
-  cursor: pointer;
-  padding: 4px 0;
+.google-client-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .google-message {
-  height: 48px;
+  height: 32px;
 }
 
 .google-message em {
   white-space: normal;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   line-height: 14px;
 }
 
@@ -1320,7 +1331,7 @@ select:focus-visible {
   gap: 6px;
 }
 
-.settings-field input[type="number"] {
+.settings-field input {
   min-width: 0;
   height: 32px;
   padding: 0 8px;

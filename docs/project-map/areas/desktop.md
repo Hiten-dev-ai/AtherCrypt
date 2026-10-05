@@ -14,13 +14,15 @@ Main also implements domain operations documented in [vault](vault.md). UI behav
 
 ## Initialization and lifecycle
 
-Main chooses existing legacy app-data root before fresh AtherCrypt state, sets Electron user/session data paths, and requests a single-instance lock. Only the lock holder creates diagnostics and runs ready-time initialization. A second instance asks the running app to show its window.
+Main chooses existing legacy app-data root before fresh AtherCrypt state, sets Electron user/session data paths, and requests a single-instance lock. Only the lock holder creates diagnostics and runs ready-time initialization. `isHiddenLaunch` recognizes `--hidden` / `--start-hidden` in initial and second-instance arguments. Hidden startup duplicates leave the window alone; manual second instances show it.
 
 `app.whenReady` denies web permissions, loads/validates the catalog, selects its active profile, normalizes device layout, restores the global startup shortcut, creates the tray, registers trusted IPC, then creates the window and USB watcher. Catalog/config errors show a startup error and quit without replacing unreadable data. Renderer startup restores profiles/mount/setup state before reporting `renderer-ready`.
 
 `createWindow` fixes content size at 560x320, loads preload, and passes `--rapsheet-initial-setup=complete|incomplete`. Preload publishes `initialSetupComplete` for the initial UI choice. Close/minimize hide the window to tray; tray Quit uses `quitApp` and `lockAndSyncSession`. Backend timers/watchers continue while hidden. Windows `powerMonitor` screen lock attempts the same guarded lock; shutdown stops background sync.
 
 Runtime options are declared at main startup: source hot reload by default; packaged apps or `--local-renderer` load built HTML. `RAPSHEET_TEST_MODE=1` / `--test-mode` set the test flag; these do not establish an isolated app-data fixture. `--hidden` / `--start-hidden` hide initial display.
+
+`installStartupShortcut` refreshes the current target, `--hidden` arguments and minimized WindowStyle 7 even when the shortcut already exists. After creating it, packaged Windows builds retire current/legacy duplicate login Run entries; the startup folder shortcut becomes the only registration. Disabling removes both current/legacy shortcuts and Run entries. The global preference remains in legacy device state.
 
 ## Trust and result contracts
 
@@ -45,7 +47,7 @@ All methods are under `window.rapsheet`. Every invoke below is registered in mai
 | `googleOAuth.getStatus` | `google-oauth:get-status` | googleConnectionStatus |
 | `googleOAuth.reconnect` | `google-oauth:reconnect` | Current custom client or publisher; authorizeGoogleDrive |
 | `googleOAuth.usePublisher` | `google-oauth:use-publisher` | publisherGoogleClient; authorizeGoogleDrive |
-| `googleOAuth.importClient` | `google-oauth:import-client` | Native file dialog; readDesktopClient; authorizeGoogleDrive |
+| `googleOAuth.useCustom(clientKey, secret)` | `google-oauth:use-custom` | Trim/validate Desktop client fields; authorizeGoogleDrive; no file dialog |
 | `setup.getStatus` | `setup:get-status` | setupStatus; optional localOnly |
 | `setup.setRapsheetKey` | `setup:set-rapsheet-key` | setRapsheetKey |
 | `setup.encryptStorage` | `setup:encrypt-storage` | encryptStorageWithRapsheetKey |

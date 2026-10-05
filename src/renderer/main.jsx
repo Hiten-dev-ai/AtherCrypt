@@ -29,7 +29,7 @@ const rapsheetApi =
       getStatus: async () => ({ ok: true, connected: false, source: "unconfigured", publisherConfigured: false }),
       reconnect: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
       usePublisher: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
-      importClient: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
+      useCustom: async () => ({ ok: false, message: "Google sign-in requires the desktop app." }),
     },
     diagnostics: { export: async () => ({ ok: false, message: "Diagnostics require the desktop app." }), reportRendererEvent: async () => undefined },
     profiles: {
@@ -254,6 +254,9 @@ function App() {
   const [settingsMessage, setSettingsMessage] = useState("");
   const [settingsView, setSettingsView] = useState("general");
   const [googleConnection, setGoogleConnection] = useState(null);
+  const [useMyKey, setUseMyKey] = useState(false);
+  const [googleClientKey, setGoogleClientKey] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [timeLimitMin, setTimeLimitMin] = useState(60);
   const [confirmDisconnect, setConfirmDisconnect] = useState("");
   const [storageMode, setStorageMode] = useState("local-copy");
@@ -273,6 +276,13 @@ function App() {
   const sessionActiveRef = useRef(false);
   const unlockInFlightRef = useRef(false);
   const setupPreparationRef = useRef(false);
+
+  useEffect(() => {
+    if (!settingsOpen) {
+      setGoogleClientKey("");
+      setGoogleClientSecret("");
+    }
+  }, [settingsOpen]);
 
   async function refreshProfiles() {
     const status = await rapsheetApi.profiles.list();
@@ -1029,6 +1039,9 @@ function App() {
     setSettingsView("general");
     setSettingsMessage("");
     setGoogleConnection(null);
+    setUseMyKey(false);
+    setGoogleClientKey("");
+    setGoogleClientSecret("");
     try {
       const duration = await rapsheetApi.getSessionDuration();
       setTimeLimitMin(Number(duration) || 60);
@@ -1036,7 +1049,10 @@ function App() {
       const mode = await rapsheetApi.getStorageMode();
       if (mode.ok) setStorageMode(mode.storageMode);
       const connection = await rapsheetApi.googleOAuth.getStatus();
-      if (connection.ok) setGoogleConnection(connection);
+      if (connection.ok) {
+        setGoogleConnection(connection);
+        setUseMyKey(connection.source === "custom");
+      }
       else setSettingsMessage(errorMessage(connection, "Could not read Google sign-in configuration."));
     } catch {}
   }
@@ -1054,7 +1070,11 @@ function App() {
       const response = await action();
       setSettingsMessage(errorMessage(response, "Google sign-in did not complete."));
       if (response.ok) {
-        setGoogleConnection(await rapsheetApi.googleOAuth.getStatus());
+        const connection = await rapsheetApi.googleOAuth.getStatus();
+        setGoogleConnection(connection);
+        setUseMyKey(connection.source === "custom");
+        setGoogleClientKey("");
+        setGoogleClientSecret("");
         if (setupIncomplete) {
           closeSettings();
           await connectAndPrepareGoogleDrive();
@@ -1144,6 +1164,9 @@ function App() {
 
   function renderSettings() {
     if (!settingsOpen) return null;
+    const hasNewClient = Boolean(googleClientKey.trim() && googleClientSecret.trim());
+    const useSavedClient = googleConnection?.source === "custom" && !googleClientKey.trim() && !googleClientSecret.trim();
+    const canSignIn = useMyKey ? hasNewClient || useSavedClient : googleConnection?.publisherConfigured;
     if (settingsView === "google") return (
       <div className="key-manager-panel settings-panel google-panel" role="dialog" aria-label="Google connection">
         <div className="key-manager-head">
@@ -1151,20 +1174,21 @@ function App() {
           <button type="button" aria-label="Close Google connection" title="Close Google connection" disabled={settingsBusy} onClick={closeSettings}><X size={14} /></button>
         </div>
         <div className="settings-body">
-          <div className="google-connection-status"><strong>{activeProfileName}</strong><span>{googleConnection?.connected ? { shared: "SHARED CLIENT", athercrypt: "ATHERCRYPT", custom: "CUSTOM CLIENT" }[googleConnection.source] : "NOT CONNECTED"}</span></div>
+          <div className="google-connection-status"><strong>{activeProfileName}</strong><span>{googleConnection?.connected ? { shared: "Using older shared key", athercrypt: "Using app key", custom: "Using my key" }[googleConnection.source] : "Not connected"}</span></div>
+          <label className="toggle-row">
+            <input type="checkbox" checked={useMyKey} disabled={settingsBusy || !canChangeDrive || !googleConnection} onChange={(event) => { setUseMyKey(event.target.checked); setGoogleClientKey(""); setGoogleClientSecret(""); setSettingsMessage(""); }} />
+            <span className="toggle-slider" />
+            <strong>Use my key</strong>
+          </label>
+          {useMyKey && <div className="google-client-fields">
+            <div className="settings-field"><label htmlFor="google-client-key">Client key</label><input id="google-client-key" type="text" value={googleClientKey} onChange={(event) => setGoogleClientKey(event.target.value)} autoComplete="off" spellCheck={false} placeholder={useSavedClient ? "Saved key" : "Google client ID"} disabled={settingsBusy || !canChangeDrive} /></div>
+            <div className="settings-field"><label htmlFor="google-client-secret">Secret</label><input id="google-client-secret" type="password" value={googleClientSecret} onChange={(event) => setGoogleClientSecret(event.target.value)} autoComplete="off" placeholder={useSavedClient ? "Saved secret" : "Google client secret"} disabled={settingsBusy || !canChangeDrive} /></div>
+          </div>}
           <div className="settings-field">
-            <button type="button" disabled={settingsBusy || !canChangeDrive || !googleConnection || (!googleConnection.connected && !googleConnection.publisherConfigured)} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.reconnect)}><Cloud size={16} /> SIGN IN WITH GOOGLE</button>
+            {settingsBusy ? <button type="button" onClick={() => rapsheetApi.setup.cancelConnect()}>CANCEL SIGN-IN</button> : <button type="button" disabled={!canChangeDrive || !googleConnection || !canSignIn} onClick={() => updateGoogleConnection(useMyKey ? useSavedClient ? rapsheetApi.googleOAuth.reconnect : () => rapsheetApi.googleOAuth.useCustom(googleClientKey, googleClientSecret) : rapsheetApi.googleOAuth.usePublisher)}><Cloud size={16} /> SIGN IN WITH GOOGLE</button>}
           </div>
-          {!settingsBusy && <details className="google-advanced">
-            <summary>Advanced</summary>
-            <div className="settings-field settings-action-row">
-              {googleConnection?.publisherConfigured && googleConnection?.source !== "athercrypt" && <button type="button" disabled={settingsBusy || !canChangeDrive} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.usePublisher)}><RefreshCw size={15} /> USE ATHERCRYPT</button>}
-              <button type="button" disabled={settingsBusy || !canChangeDrive} onClick={() => updateGoogleConnection(rapsheetApi.googleOAuth.importClient)}><FolderOpen size={15} /> IMPORT CLIENT JSON</button>
-            </div>
-          </details>}
-          {settingsBusy && <div className="settings-field"><button type="button" onClick={() => rapsheetApi.setup.cancelConnect()}>CANCEL SIGN-IN</button></div>}
         </div>
-        <div className="key-manager-message google-message" role="status"><em title={settingsMessage}>{settingsMessage || (!googleConnection?.publisherConfigured ? "AtherCrypt sign-in is not configured in this build." : "")}</em></div>
+        <div className="key-manager-message google-message" role="status"><em title={settingsMessage}>{settingsMessage || (useMyKey ? useSavedClient ? "Your key is saved. Enter both fields to replace it." : "Enter your Google Desktop app credentials. Works in both storage modes." : !googleConnection?.publisherConfigured ? "Enable Use my key to sign in with your Google credentials." : "Sign in with the app's Google key, or enable Use my key.")}</em></div>
       </div>
     );
 

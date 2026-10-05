@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld("rapsheet", {
     getStatus: () => ipcRenderer.invoke("google-oauth:get-status"),
     reconnect: () => ipcRenderer.invoke("google-oauth:reconnect"),
     usePublisher: () => ipcRenderer.invoke("google-oauth:use-publisher"),
-    importClient: () => ipcRenderer.invoke("google-oauth:import-client"),
+    useCustom: (clientKey, secret) => ipcRenderer.invoke("google-oauth:use-custom", clientKey, secret),
   },
   diagnostics: {
     export: () => ipcRenderer.invoke("diagnostics:export"),

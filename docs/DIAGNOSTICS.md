@@ -62,3 +62,9 @@ The user subsequently requested installation and a source push, explicitly choos
 Verify and Edge fixtures passed. Package/source comparisons matched all 12 Electron/renderer files, with ARM64 PE identities for the app and rclone. The initial CLI filename template was consumed by shell environment expansion; the dedicated config now owns it. ASAR validation must use native Windows path separators; nested renderer files were present, not missing.
 
 Installation exited 0, executable version is 0.1.3.0, and the installed archive matches the checked package. All 145 state files remained byte-identical before first launch. Renderer loaded/ready diagnostics contain no failures. See [the upgrade record](releases/v0.1.3.md) for checksum, installer path, and limitations. Source publication does not publish an installer or create a GitHub release.
+
+## 2026-10-05 Startup and personal-key update
+
+Version 0.1.4 replaces user JSON import with **Use my key**, **Client key** and masked **Secret**, using the same staged reauthorization in both storage modes. `google-oauth:use-custom` is a fixed diagnostic operation; credential arguments are never logged. Hidden second-instance launches no longer foreground the app; startup refreshes minimized shortcuts and retires duplicate current/legacy Run entries.
+
+65 unit/workflow tests, syntax/project checks, build and rendered Edge fixtures passed. Fixtures include both-mode personal-key submission/reconnect, partial fields, masking/clearing, interactive Cancel, 560x320 bounds and overlap checks without renderer/CSP failures. ARM64 package and installation checks preserved all 145 state files. Full evidence and remaining live-service limits are in [0.1.4 upgrade record](releases/v0.1.4.md). No GitHub release/tag is part of this update.

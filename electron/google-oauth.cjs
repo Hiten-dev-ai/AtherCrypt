@@ -5,10 +5,10 @@ function desktopClient(value) {
   const client = value?.installed;
   if (!client || value.web || typeof client.client_id !== "string" || !/^\d+(?:-[a-z0-9_-]+)?\.apps\.googleusercontent\.com$/i.test(client.client_id) ||
       typeof client.client_secret !== "string" || !/^[a-z0-9_-]{1,256}$/i.test(client.client_secret)) {
-    throw new Error("Choose a Google Desktop app client JSON, not a Web or service-account credential.");
+    throw new Error("Enter valid credentials from a Google Desktop app OAuth client.");
   }
   if (/^202264815644(?:[.-])/.test(client.client_id)) {
-    throw new Error("The retired shared rclone client cannot be used as the AtherCrypt sign-in client.");
+    throw new Error("Use a client key from your own Google Desktop app.");
   }
   return { client_id: client.client_id, client_secret: client.client_secret };
 }

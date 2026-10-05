@@ -34,7 +34,8 @@ app.setName("AtherCrypt");
 const isDev = !app.isPackaged;
 const useLocalRenderer = !isDev || process.argv.includes("--local-renderer");
 const testMode = process.env.RAPSHEET_TEST_MODE === "1" || process.argv.includes("--test-mode");
-const startHidden = process.argv.includes("--hidden") || process.argv.includes("--start-hidden");
+const isHiddenLaunch = (argv) => argv.includes("--hidden") || argv.includes("--start-hidden");
+const startHidden = isHiddenLaunch(process.argv);
 let mountProcess = null;
 let mountedDrive = null;
 let mainWindow = null;
@@ -92,8 +93,8 @@ process.on("uncaughtExceptionMonitor", (error) => diagnostics?.record("main-fail
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    showMainWindow();
+  app.on("second-instance", (_event, argv) => {
+    if (!isHiddenLaunch(argv)) showMainWindow();
   });
 }
 
@@ -2370,7 +2371,7 @@ async function verifyGoogleDriveAuthorization(configPath, remote, config) {
 }
 
 async function authorizeGoogleDrive(client) {
-  if (!client) return { ok: false, message: "AtherCrypt Google sign-in is not configured in this build. The publisher must supply a Desktop OAuth client. Advanced custom sign-in is available in Settings." };
+  if (!client) return { ok: false, message: "App sign-in is not configured in this build. Open Settings > Google Connection and enable Use my key." };
   googleDriveAuthCancelled = false;
   const config = loadDeviceConfig();
   const remote = config.googleDrive.remote || RAPSHEET_REMOTE;
@@ -2661,23 +2662,6 @@ async function installStartupShortcut() {
   config.startupEnabled = true;
   saveDeviceConfig(config, LEGACY_PROFILE_ID);
 
-  if (process.platform === "win32" && !isDev) {
-    try {
-      app.setLoginItemSettings({
-        openAtLogin: true,
-        enabled: true,
-        name: "AtherCrypt",
-        path: app.getPath("exe"),
-        args: ["--hidden"],
-      });
-    } catch {}
-  }
-
-  if (fs.existsSync(startupShortcutPath())) {
-    try { fs.rmSync(legacyStartupShortcutPath(), { force: true }); } catch {}
-    return { ok: true, message: "Startup enabled." };
-  }
-
   try {
     const startup = path.dirname(startupShortcutPath());
     fs.mkdirSync(startup, { recursive: true });
@@ -2707,8 +2691,16 @@ async function installStartupShortcut() {
     if (result.status !== 0 || !fs.existsSync(shortcut)) {
       return { ok: false, message: "Could not create the Startup shortcut." };
     }
+    // Keep one minimized startup entry and retire duplicate Run entries from older versions.
+    if (process.platform === "win32" && !isDev) {
+      for (const name of ["AtherCrypt", "Rapsheet"]) {
+        app.setLoginItemSettings({ openAtLogin: false, enabled: false, name, path: app.getPath("exe"), args: ["--hidden"] });
+      }
+    }
     try { fs.rmSync(legacyStartupShortcutPath(), { force: true }); } catch {}
-  } catch {}
+  } catch {
+    return { ok: false, message: "Could not update the Startup shortcut." };
+  }
 
   return { ok: true, message: "Startup enabled." };
 }
@@ -2720,13 +2712,9 @@ function removeStartupShortcut() {
 
   try {
     if (process.platform === "win32" && !isDev) {
-      app.setLoginItemSettings({
-        openAtLogin: false,
-        enabled: false,
-        name: "AtherCrypt",
-        path: app.getPath("exe"),
-        args: ["--hidden"],
-      });
+      for (const name of ["AtherCrypt", "Rapsheet"]) {
+        app.setLoginItemSettings({ openAtLogin: false, enabled: false, name, path: app.getPath("exe"), args: ["--hidden"] });
+      }
     }
   } catch {}
 
@@ -3734,15 +3722,10 @@ app.whenReady().then(() => {
     assertProfileCanChange();
     return runProfileAction(() => authorizeGoogleDrive(publisherGoogleClient()));
   });
-  registerTrustedHandler("google-oauth:import-client", () => {
+  registerTrustedHandler("google-oauth:use-custom", (_event, clientKey, secret) => {
     assertProfileCanChange();
-    return runProfileAction(async () => {
-      const selected = await dialog.showOpenDialog(mainWindow, { title: "Google Desktop OAuth client", properties: ["openFile"], filters: [{ name: "Google client JSON", extensions: ["json"] }] });
-      if (selected.canceled || !selected.filePaths[0]) return { ok: false, cancelled: true, message: "Existing connection was kept." };
-      const client = readDesktopClient(selected.filePaths[0]);
-      if (!client) return { ok: false, message: "Google client JSON was not found." };
-      return authorizeGoogleDrive(client);
-    });
+    const client = desktopClient({ installed: { client_id: typeof clientKey === "string" ? clientKey.trim() : clientKey, client_secret: typeof secret === "string" ? secret.trim() : secret } });
+    return runProfileAction(() => authorizeGoogleDrive(client));
   });
   registerTrustedHandler("setup:cancel-connect", () => {
     googleDriveAuthCancelled = true;

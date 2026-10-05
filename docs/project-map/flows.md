@@ -8,7 +8,7 @@ Every chain names the current responsible path and symbol. Backend functions bel
 
 1. `package.json.main` starts main; top-level initialization chooses legacy/fresh user data, applies runtime flags, requests the single-instance lock and creates diagnostics for the lock holder.
 2. `app.whenReady` denies permissions, calls profiles `loadCatalog`, selects `activeProfileId`, calls `ensureDeviceLayout`, restores startup preference, creates tray, registers IPC, creates window and starts USB watcher. Invalid catalog/device state shows an error and quits.
-3. `createWindow` supplies preload and initial-setup hint, loads Vite loopback or built `dist/renderer/index.html`, and enforces sandbox/navigation.
+3. `createWindow` supplies preload and initial-setup hint, loads Vite loopback or built `dist/renderer/index.html`, and enforces sandbox/navigation. `isHiddenLaunch` suppresses initial display and foregrounding from duplicate hidden launches. Startup registration refreshes the minimized shortcut and removes duplicate current/legacy Run entries.
 4. HTML starts React `App`; startup effect calls `refreshProfiles`, `restoreMountedSession`, `refreshSetupStatus` and optional USB refresh, then sets ready and reports renderer-ready. Main-loaded and renderer-ready are distinct events.
 
 Owners: [desktop](areas/desktop.md), [renderer](areas/renderer.md). Checks: syntax/project/build, VM workflow and browser fixtures.
@@ -27,7 +27,7 @@ Owners: [vault](areas/vault.md#metadata-and-drive-layout). Contracts/constraints
 
 ## Reauthorize the selected vault
 
-1. Renderer `renderSettings` / `updateGoogleConnection` selects reconnect, publisher, or imported client through preload `googleOAuth`.
+1. Renderer `renderSettings` / `updateGoogleConnection` selects publisher sign-in with Use my key off, or personal credentials via `googleOAuth.useCustom(clientKey, secret)` with it on. A saved custom key can reconnect with blank fields; entering replacements requires both fields. Secret is masked, cleared on success/close/profile change, and never returned by status. No user JSON file is needed.
 2. Main trusted handler calls `assertProfileCanChange` / `runProfileAction`; `authorizeGoogleDrive` checks both VFS metadata trees.
 3. `electron/google-oauth.cjs:replaceAuthorization` copies working config into staging; main writes native client options and `authenticateGoogleDrive` runs rclone reconnect in the system browser.
 4. `verifyGoogleDriveAuthorization` requires a returned token, accessible Drive and matching existing vault fingerprint before staged rename over working credentials. Cancellation/timeout/wrong-vault/network failure preserves the original config; normal cleanup removes staging.

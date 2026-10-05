@@ -24,7 +24,7 @@ The renderer has no Node/filesystem authority. `rapsheetApi` consumes the preloa
 | Unlock/mount transition | `unlock`, `mountTransition`, `unlockInFlightRef`, `mountStatusEpochRef`, `sessionActiveRef` | unlock response/events/status; prevents stale password-view restoration |
 | Lock/Open | `lockSession`, `applyLockedState`, `openMountedDrive`, `syncing`, `flushing` | lock-session and active-drive Open; dismount/sync events |
 | Timer | `sessionEndsAt`, `sessionTotal`, `secondsLeft`, `manualLockOnly`, `timePercent` | Backend deadline; display-only interval and focus/visibility refresh |
-| Settings/Google Advanced | `openSettings`, `renderSettings`, `updateGoogleConnection`, `saveTimeLimit`, `changeStorageMode` | googleOAuth methods, duration/storage-mode setters; protected while mounted/syncing |
+| Settings/Use my key | `openSettings`, `renderSettings`, `updateGoogleConnection`, `useMyKey`, `googleClientKey`, `googleClientSecret`, `saveTimeLimit`, `changeStorageMode` | googleOAuth.useCustom/reconnect/usePublisher; duration/storage-mode setters; protected while mounted/syncing |
 | USB keys | `openKeyManager`, `renderKeyManager`, `addUsbKeyFromManager`, `removeUsbKeyFromManager` | setup.installUsbKey; key status/revoke APIs |
 | Error/reference/report | `errorMessage`, `reportRendererFailure`, `exportDiagnostics` | Safe diagnostic codes/export; mutation diagnosticId |
 
@@ -35,6 +35,8 @@ The subscription effect consumes all seven [main events](desktop.md#main-events)
 `restoreMountedSession` captures the request epoch/profile, refuses stale responses or replies during unlock, and restores the backend deadline. Successful unlock advances the epoch and mounted state before ending transition UI. Display countdown does not enforce locking; main owns expiry while hidden.
 
 JSX panels and `.rapsheet` target 560x320 content. Relevant CSS owners include `.settings-panel`, `.google-panel`, `.key-manager-panel`, `.session-panel`, `.setup-panel`, `.time-track`, and `.progress-line`. Keep keyboard focus and reduced-motion rules. Native progress values avoid inline styles blocked by `style-src 'self'`; the external stylesheet is required during hot reload too. `scripts/check-project.cjs` checks these invariants.
+
+Google settings use the Use my key switch and two text/password fields. Draft fields clear when Settings closes, the active profile changes, or sign-in succeeds. A saved custom connection reconnects with blank fields; partial replacement disables sign-in. Turning the switch off chooses publisher sign-in but does not change persisted credentials until authorization succeeds. Busy sign-in replaces the sign-in button with Cancel in the same row so every control fits the fixed window.
 
 ## Verification and uncertainty
 

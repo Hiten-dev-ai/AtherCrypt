@@ -17,14 +17,14 @@ const server = http.createServer((request, response) => {
   response.end(fs.readFileSync(file));
 });
 
-function fixture({ stage = "complete", driveCount = 2, activeSecond = false, publisherConfigured = true } = {}) {
+function fixture({ stage = "complete", driveCount = 2, activeSecond = false, publisherConfigured = true, storageMode = "cloud-vfs" } = {}) {
   const subscribers = {};
   const subscribe = (name) => (callback) => { subscribers[name] = callback; return () => {}; };
   const status = {
     setupComplete: stage === "complete", remoteConfigured: stage !== "clean",
     folderReady: stage !== "clean", rapsheetKeyConfigured: ["final", "complete"].includes(stage),
     encryptedStorageReady: ["final", "complete"].includes(stage), winFspInstalled: true,
-    startupInstalled: false, storageMode: "cloud-vfs",
+    startupInstalled: false, storageMode,
   };
   const profiles = { ok: true, activeId: activeSecond ? "fixture-2" : "legacy", onboardingComplete: stage === "complete", profiles: [
     { id: "legacy", name: "Drive 1", ready: stage === "complete" },
@@ -33,15 +33,21 @@ function fixture({ stage = "complete", driveCount = 2, activeSecond = false, pub
   const mount = { mounted: false, mounting: false, checkingUsb: false, manualLockOnly: false, sessionEndsAt: 0, state: "idle" };
   const keys = [1, 2, 3].map((index) => ({ id: String(index), index, detected: index === 1, detectedDrive: index === 1 ? "E:\\" : "" }));
   let removed = false;
+  let source = "shared";
   const calls = [];
   window.__fixture = { status, calls, subscribers, mount, profiles, oauthResult: { ok: true, message: "Google Drive sign-in updated." } };
   window.rapsheet = {
     initialSetupComplete: status.setupComplete,
     googleOAuth: {
-      getStatus: async () => ({ ok: true, connected: status.remoteConfigured, source: "shared", publisherConfigured }),
+      getStatus: async () => ({ ok: true, connected: status.remoteConfigured, source, publisherConfigured }),
       reconnect: async () => { calls.push("oauth-reconnect"); return window.__fixture.oauthResult; },
-      usePublisher: async () => { calls.push("oauth-publisher"); return window.__fixture.oauthResult; },
-      importClient: async () => { calls.push("oauth-import"); return window.__fixture.oauthResult; },
+      usePublisher: async () => { calls.push("oauth-publisher"); if (window.__fixture.oauthResult.ok) source = "athercrypt"; return window.__fixture.oauthResult; },
+      useCustom: async (clientKey, secret) => {
+        calls.push({ clientKey, secret, storageMode: status.storageMode });
+        const response = window.__fixture.deferOAuth ? await new Promise(resolve => { window.__fixture.finishOAuth = resolve; }) : window.__fixture.oauthResult;
+        if (response.ok) { source = "custom"; status.remoteConfigured = true; }
+        return response;
+      },
     },
     diagnostics: { export: async () => ({ ok: true, message: "Report saved." }), reportRendererEvent: async (code) => calls.push(code) },
     profiles: {
@@ -94,7 +100,7 @@ function fixture({ stage = "complete", driveCount = 2, activeSecond = false, pub
       setRapsheetKey: async () => { status.rapsheetKeyConfigured = true; return { ok: true }; },
       encryptStorage: async () => { status.encryptedStorageReady = true; return { ok: true }; },
       installUsbKey: async () => ({ ok: true }), installWinFsp: async () => ({ ok: true }),
-      cancelConnect: async () => ({ ok: true }),
+      cancelConnect: async () => { calls.push("oauth-cancel"); window.__fixture.finishOAuth?.({ ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." }); return { ok: true }; },
       complete: async () => { status.setupComplete = true; return { ok: true }; },
     },
     resizeWindow: async () => {}, closeWindow: async () => {},
@@ -117,6 +123,17 @@ async function capture(page, name) {
     return faults;
   });
   assert.deepEqual(faults, [], `${name}: ${faults.join(", ")}`);
+  const coveredGoogleControls = await page.evaluate(() => {
+    const body = document.querySelector(".google-panel .settings-body");
+    if (!body) return [];
+    const bounds = body.getBoundingClientRect();
+    return Array.from(body.querySelectorAll('button, input:not([type="checkbox"])')).filter(element => {
+      const rect = element.getBoundingClientRect();
+      const top = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return rect.bottom > bounds.bottom + 1 || !element.contains(top);
+    }).map(element => element.id || element.textContent);
+  });
+  assert.deepEqual(coveredGoogleControls, [], `${name}: Google controls are obscured`);
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector("h1")).fontFamily.includes("Segoe")), true, "Stylesheet did not load.");
   await page.screenshot({ path: path.join(proof, `${name}.png`) });
 }
@@ -146,12 +163,24 @@ async function main() {
     assert.equal(await connection.getByRole("textbox").count(), 0);
     assert.equal(await connection.getByRole("button", { name: "IMPORT CLIENT JSON" }).isVisible(), false);
     await capture(page, "google-connection");
-    await connection.getByText("Advanced", { exact: true }).click();
-    await capture(page, "google-advanced");
-    await page.evaluate(() => { window.__fixture.oauthResult = { ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." }; });
+    await connection.getByRole("checkbox", { name: "Use my key", exact: true }).check();
+    assert.equal(await connection.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).isDisabled(), true);
+    await connection.getByLabel("Client key", { exact: true }).fill("123456789-fixture.apps.googleusercontent.com");
+    assert.equal(await connection.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).isDisabled(), true);
+    await connection.getByLabel("Secret", { exact: true }).fill("fixture-secret");
+    assert.equal(await connection.getByLabel("Secret", { exact: true }).getAttribute("type"), "password");
+    await capture(page, "google-my-key");
+    await page.evaluate(() => { window.__fixture.deferOAuth = true; });
     await connection.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).click();
+    await connection.getByRole("button", { name: "CANCEL SIGN-IN", exact: true }).waitFor();
+    assert.equal(await connection.getByRole("checkbox", { name: "Use my key", exact: true }).isDisabled(), true);
+    assert.equal(await connection.getByLabel("Secret", { exact: true }).isDisabled(), true);
+    await capture(page, "google-sign-in-pending");
+    await connection.getByRole("button", { name: "CANCEL SIGN-IN", exact: true }).click();
     await connection.getByText("Sign-in cancelled. Existing connection was kept.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.__fixture.calls.includes("oauth-cancel")), true);
     assert.equal(await page.evaluate(() => window.__fixture.status.setupComplete), true);
+    assert.equal(await connection.getByText("Using older shared key", { exact: true }).isVisible(), true);
     await page.getByRole("button", { name: "Close Google connection" }).click();
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Close settings" }).click();
@@ -246,10 +275,37 @@ async function main() {
     await missingClient.getByRole("button", { name: "Settings", exact: true }).click();
     await missingClient.getByRole("button", { name: "GOOGLE CONNECTION", exact: true }).click();
     assert.equal(await missingClient.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).isDisabled(), true);
-    await missingClient.getByText("Advanced", { exact: true }).click();
+    await missingClient.getByRole("checkbox", { name: "Use my key", exact: true }).check();
     await capture(missingClient, "publisher-not-configured");
+    const personalKeys = [];
+    for (const storageMode of ["local-copy", "cloud-vfs"]) {
+      const personalKey = await browser.newPage({ viewport: { width: 560, height: 320 } });
+      personalKeys.push(personalKey);
+      personalKey.on("pageerror", (error) => errors.push(error.message));
+      await personalKey.addInitScript(fixture, { publisherConfigured: false, storageMode });
+      await personalKey.goto(url);
+      await personalKey.getByRole("button", { name: "Settings", exact: true }).click();
+      await personalKey.getByRole("button", { name: "GOOGLE CONNECTION", exact: true }).click();
+      await personalKey.getByRole("checkbox", { name: "Use my key", exact: true }).check();
+      await personalKey.getByLabel("Client key", { exact: true }).fill("123456789-fixture.apps.googleusercontent.com");
+      await personalKey.getByLabel("Secret", { exact: true }).fill("fixture-secret");
+      await capture(personalKey, `google-my-key-${storageMode}`);
+      await personalKey.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).click();
+      await personalKey.getByText("Using my key", { exact: true }).waitFor();
+      assert.deepEqual(await personalKey.evaluate(() => window.__fixture.calls.find(call => typeof call === "object")), { clientKey: "123456789-fixture.apps.googleusercontent.com", secret: "fixture-secret", storageMode });
+      assert.equal(await personalKey.getByLabel("Secret", { exact: true }).inputValue(), "");
+      await personalKey.getByRole("button", { name: "Close Google connection" }).click();
+      await personalKey.getByRole("button", { name: "Settings", exact: true }).click();
+      await personalKey.getByRole("button", { name: "GOOGLE CONNECTION", exact: true }).click();
+      assert.equal(await personalKey.getByRole("checkbox", { name: "Use my key", exact: true }).isChecked(), true);
+      await personalKey.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).click();
+      await personalKey.waitForFunction(() => window.__fixture.calls.includes("oauth-reconnect"));
+      await personalKey.getByRole("checkbox", { name: "Use my key", exact: true }).uncheck();
+      assert.equal(await personalKey.getByLabel("Client key", { exact: true }).count(), 0);
+      assert.equal(await personalKey.getByRole("button", { name: "SIGN IN WITH GOOGLE", exact: true }).isDisabled(), true);
+    }
     assert.deepEqual(errors, []);
-    for (const target of [page, firstRun, secondDrive, missingClient]) {
+    for (const target of [page, firstRun, secondDrive, missingClient, ...personalKeys]) {
       assert.equal(await target.evaluate(() => window.__fixture.calls.some((code) => /^(csp-|renderer-error|renderer-rejection)/.test(code))), false);
     }
     console.log(`Renderer workflow fixtures passed. Screenshots: ${proof}`);

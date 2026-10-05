@@ -11,10 +11,11 @@ const mainPath = path.resolve(__dirname, "../electron/main.cjs");
 const source = fs.readFileSync(mainPath, "utf8");
 const localRequire = createRequire(mainPath);
 
-function harness(t, { usb = false, mountFails = false, spawnAuth } = {}) {
+function harness(t, { usb = false, mountFails = false, spawnAuth, argv = [], packaged = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "athercrypt-workflow-"));
   const handlers = new Map();
   const calls = [];
+  const appEvents = new Map();
   let ready;
   const config = {
     startupEnabled: false,
@@ -25,8 +26,10 @@ function harness(t, { usb = false, mountFails = false, spawnAuth } = {}) {
   };
   const electron = {
     app: {
+      isPackaged: packaged,
       getPath: () => temp,
-      setPath() {}, setName() {}, on() {}, quit() {}, setAppUserModelId() {},
+      setPath() {}, setName() {}, on(event, callback) { appEvents.set(event, callback); }, quit() {}, setAppUserModelId() {},
+      setLoginItemSettings(options) { calls.push(options); },
       getVersion: () => "test",
       requestSingleInstanceLock: () => true,
       whenReady: () => ({ then(callback) { ready = callback; } }),
@@ -42,7 +45,7 @@ function harness(t, { usb = false, mountFails = false, spawnAuth } = {}) {
       if (name === "node:child_process" && spawnAuth) return { ...localRequire(name), spawn: spawnAuth };
       return localRequire(name);
     },
-    __dirname: path.dirname(mainPath), process: { ...process, on() {} }, Buffer, URL, Error, console,
+    __dirname: path.dirname(mainPath), process: { ...process, argv, on() {} }, Buffer, URL, Error, console,
     setTimeout, clearTimeout, setInterval, clearInterval,
     __config: config, __calls: calls, __usb: usb, __mountFails: mountFails,
   });
@@ -81,8 +84,79 @@ function harness(t, { usb = false, mountFails = false, spawnAuth } = {}) {
     vm.runInContext("clearSessionCountdown()", context);
     fs.rmSync(temp, { recursive: true, force: true });
   });
-  return { handlers, calls, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
+  return { handlers, calls, appEvents, context, config, temp, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
 }
+
+test("startup duplicate instances stay hidden while manual launches show the window", (t) => {
+  const app = harness(t, { argv: ["AtherCrypt.exe", "--hidden"] });
+  vm.runInContext("showMainWindow = () => __calls.push('show')", app.context);
+  assert.equal(vm.runInContext("startHidden", app.context), true);
+  for (const flag of ["--hidden", "--start-hidden"]) app.appEvents.get("second-instance")({}, ["AtherCrypt.exe", flag]);
+  assert.deepEqual(app.calls, []);
+  app.appEvents.get("second-instance")({}, ["AtherCrypt.exe"]);
+  assert.deepEqual(app.calls, ["show"]);
+});
+
+test("enabling startup refreshes an existing minimized shortcut and retires duplicate login entries", async (t) => {
+  const app = harness(t, { packaged: true });
+  vm.runInContext(`
+    startupShortcutPath = () => path.join(userData, 'AtherCrypt.lnk');
+    fs.writeFileSync(startupShortcutPath(), 'old shortcut');
+    runCommand = async (_command, args) => { __calls.push(args.join(' ')); return { status: 0 }; };
+  `, app.context);
+  assert.equal((await app.invoke("setup:set-startup-enabled", true)).ok, true);
+  const script = app.calls.find(value => typeof value === "string");
+  assert.ok(script, "Existing shortcut was not refreshed");
+  assert.match(script, /Arguments = '--hidden'/);
+  assert.match(script, /WindowStyle = 7/);
+  assert.deepEqual(app.calls.filter(value => typeof value === "object").map(value => [value.name, value.openAtLogin]), [["AtherCrypt", false], ["Rapsheet", false]]);
+});
+
+for (const mode of ["local-copy", "cloud-vfs"]) {
+  test(`personal Google credentials authorize through the staged config in ${mode} mode`, async (t) => {
+    const app = harness(t);
+    app.config.mount.storageMode = mode;
+    vm.runInContext(`
+      writeRcloneConfigSection('rapsheet_drive', { type: 'drive', token: 'old-token' });
+      writeRcloneConfigSection('rapsheet_secure', { type: 'crypt', password: 'unchanged' });
+      authenticateGoogleDrive = async file => {
+        const section = parseRcloneConfig(file).rapsheet_drive;
+        __calls.push({ ...section });
+        writeRcloneConfigSection('rapsheet_drive', { ...section, token: 'new-token' }, file);
+        return { ok: true };
+      };
+      runRclone = async () => ({ status: 0, stdout: '[]' });
+    `, app.context);
+    const response = await app.invoke("google-oauth:use-custom", " 123456789-fixture.apps.googleusercontent.com ", " fixture-secret ");
+    assert.equal(response.ok, true, response.message);
+    assert.equal(app.calls[0].client_id, "123456789-fixture.apps.googleusercontent.com");
+    assert.equal(app.calls[0].client_secret, "fixture-secret");
+    assert.equal(app.calls[0].token, undefined);
+    assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_drive.token", app.context), "new-token");
+    assert.equal(vm.runInContext("parseRcloneConfig().rapsheet_secure.password", app.context), "unchanged");
+    const status = await app.invoke("google-oauth:get-status");
+    assert.equal(status.source, "custom");
+    assert.doesNotMatch(JSON.stringify(status), /fixture-secret|123456789|new-token/);
+    await app.invoke("google-oauth:reconnect");
+    assert.equal(app.calls[1].client_id, app.calls[0].client_id);
+  });
+}
+
+test("invalid personal credentials never start authentication or replace working credentials", async (t) => {
+  const app = harness(t);
+  vm.runInContext(`
+    writeRcloneConfigSection('rapsheet_drive', { type: 'drive', token: 'old-token' });
+    globalThis.__original = fs.readFileSync(privateRcloneConfigPath(), 'utf8');
+    authenticateGoogleDrive = async () => { __calls.push('auth'); return { ok: true }; };
+  `, app.context);
+  for (const [key, secret] of [["bad-key", "secret"], ["123456789-fixture.apps.googleusercontent.com", ""], [null, {}]]) {
+    const response = await app.invoke("google-oauth:use-custom", key, secret);
+    assert.equal(response.ok, false);
+    assert.doesNotMatch(response.message, /bad-key|\bsecret\b/);
+  }
+  assert.deepEqual(app.calls, []);
+  assert.equal(vm.runInContext("fs.readFileSync(privateRcloneConfigPath(), 'utf8') === __original", app.context), true);
+});
 
 test("password unlock reports the successful mount and its backend deadline", async (t) => {
   const app = harness(t);
@@ -297,7 +371,7 @@ test("missing publisher configuration fails before launching Google sign-in", as
   vm.runInContext("publisherGoogleClient = () => null", app.context);
   const response = await app.invoke("setup:connect-google-drive");
   assert.equal(response.ok, false);
-  assert.match(response.message, /publisher must supply/);
+  assert.match(response.message, /enable Use my key/);
   assert.equal(vm.runInContext("googleDriveAuthProc", app.context), null);
 });
 
