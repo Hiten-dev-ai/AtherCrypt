@@ -41,7 +41,7 @@ contextBridge.exposeInMainWorld("rapsheet", {
     installStartupShortcut: () => ipcRenderer.invoke("setup:install-startup-shortcut"),
     setStartupEnabled: (enabled) => ipcRenderer.invoke("setup:set-startup-enabled", enabled),
     complete: () => ipcRenderer.invoke("setup:complete"),
-    installWinFsp: () => ipcRenderer.invoke("setup:install-winfsp"),
+    openWinFspDownload: () => ipcRenderer.invoke("setup:open-winfsp-download"),
     resetAccount: () => ipcRenderer.invoke("setup:reset-account"),
   },
   getSessionDuration: () => ipcRenderer.invoke("rapsheet:get-session-duration"),

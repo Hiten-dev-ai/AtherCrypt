@@ -79,9 +79,6 @@ for (const required of [
   "tests/google-oauth.test.cjs",
   "tests/remote-metadata.test.cjs",
   "src/renderer/main.jsx",
-  "resources/bin/win-arm64/rclone.exe",
-  "resources/bin/win-x64/rclone.exe",
-  "resources/installers/winfsp.msi",
   "resources/icons/rapsheet-icon.png",
   ".github/workflows/ci.yml",
 ]) {

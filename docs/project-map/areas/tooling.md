@@ -4,7 +4,7 @@
 
 ## Ownership
 
-Individual file roles are in [root/configuration](../inventory.md#root-configuration-and-automation), [scripts/resources](../inventory.md#scripts-and-resource-inputs), and [documentation](../inventory.md#documentation-and-navigation). This area owns command definitions, automation, packaging inputs, external resources, root launchers and guide maintenance. Runtime vault logic belongs to [vault](vault.md); HTML/Vite behavior to [renderer](renderer.md); fixtures to [verification](verification.md).
+Individual file roles are in [root/configuration](../inventory.md#root-configuration-and-automation), [scripts/resources](../inventory.md#scripts-and-resource-inputs), and [documentation](../inventory.md#documentation-and-navigation). This area owns command definitions, automation, packaging inputs, external resources, root launchers, license metadata and guide maintenance. Runtime vault logic belongs to [vault](vault.md); HTML/Vite behavior to [renderer](renderer.md); fixtures to [verification](verification.md).
 
 ## Build and CI
 
@@ -12,7 +12,7 @@ Individual file roles are in [root/configuration](../inventory.md#root-configura
 
 `scripts/check-project.cjs` checks entry point, product name, preserved app ID `com.rapsheet.app`, matching package/lockfile versions, required resources/files, full-cache/fixed-drive flags, removable classification, external CSS/native progress, and uninstall data preservation. `--release` requires valid publisher Desktop OAuth; `--existing-accounts` permits absent publisher input but validates any present file. Normal verify does not require credentials.
 
-`dist:win:prepare` runs release validation, vendors missing binaries, builds renderer and ICO. Standard packaging includes `dist/renderer/**/*`, `electron/**/*`, `package.json`, and extra resources for OAuth/rclone/WinFsp/icons. `scripts/electron-builder-existing.cjs` inherits normal build settings, sets `athercryptBuild: existing-accounts`, and changes the artifact filename. Its npm path uses `--publish never`.
+`dist:win:prepare` runs release validation, downloads missing rclone binaries, builds renderer and ICO. Standard packaging includes `dist/renderer/**/*`, `electron/**/*`, `package.json`, and extra resources for OAuth/rclone/icons. WinFsp is user-installed and is not downloaded or bundled. `scripts/electron-builder-existing.cjs` inherits normal build settings, sets `athercryptBuild: existing-accounts`, and changes the artifact filename. Its npm path uses `--publish never`.
 
 CI `.github/workflows/ci.yml` validates on push, pull_request, and workflow_dispatch with Windows/Node 22, `npm ci`, and `npm run verify`. Packaging follows successful validation only on manual dispatch or a `v*` tag ref. It writes the ignored publisher resource from secret `ATHERCRYPT_GOOGLE_CLIENT_JSON`, builds both architectures and uploads 14-day artifacts. It does not define a GitHub release-publication step.
 
@@ -27,7 +27,7 @@ Run from repository root; prefix npm commands with `rtk` under host instructions
 | `build`, `preview` | Vite build / preview | Produces or serves `dist/renderer` |
 | `lint`, `test`, `check:project`, `verify` | Syntax, Node tests, invariants; verify chains those plus build | No browser or mount integration in verify |
 | `test:mount:local`, `test:renderer`, `test:startup` | Integration harnesses | See [fixture prerequisites](verification.md#integration-boundaries) |
-| `vendor:deps` | `scripts/vendor-deps.cjs` | Network only for missing/unusable binaries; vendored resource writes |
+| `vendor:deps` | `scripts/vendor-deps.cjs` | Downloads missing/unusable rclone binaries; writes ignored `resources/bin/` files |
 | `build:icons` | `scripts/make-icons.cjs` | Supplied PNG/dependencies; writes `build/icon.ico` |
 | `dist:win:prepare` | Release gate, vendoring, renderer, ICO | Publisher client required |
 | `dist`, `dist:win:all` | Prepare then ARM64 and x64 NSIS builds | Windows packaging; unsigned; `release/` output |
@@ -44,7 +44,7 @@ Run from repository root; prefix npm commands with `rtk` under host instructions
 
 `resources/icons/rapsheet-icon.png` is the single supplied 1024x1024 PNG source, consumed by main `appIconPath` / tray and copied as an extra resource. Header dimensions were checked during inventory. `make-icons.cjs` converts it to `build/icon.ico`, used by electron-builder. It does not regenerate artwork.
 
-`vendor-deps.cjs` downloads missing/unusable ARM64/x64 rclone from upstream architecture archives and WinFsp MSI from its upstream release API. Existing sufficiently large files are reused. Temporary downloads/extractions use `resources/.vendor-tmp/`. Resources are consumed by main `bundledRclonePath`, `bundledWinFspInstallerPath`, `isWinFspInstalled`, and `installWinFsp`. Upstream binaries were classified by role/path; their internals, download integrity and package architecture were not re-audited here. Historical package evidence belongs to release docs.
+`vendor-deps.cjs` downloads missing/unusable ARM64/x64 rclone from upstream architecture archives and copies each archive's `COPYING` notice. `resources/bin/` is ignored by Git; electron-builder includes it in packaged apps. Temporary downloads/extractions use `resources/.vendor-tmp/`. Main consumes rclone through `bundledRclonePath`. WinFsp remains a runtime prerequisite; main checks its installation and setup opens the official releases page. A user installs it separately. Removing the MSI stops this project from redistributing that installer; it does not establish license compatibility for an AtherCrypt release that depends on WinFsp. Review upstream terms before shipping. Upstream binary internals and download integrity were not re-audited here. Historical package evidence belongs to release docs.
 
 Publisher `resources/oauth/google-client.json` is ignored and absent in the baseline. Its schema/client validation belongs to OAuth helper; configuration prerequisites belong to [GOOGLE_OAUTH.md](../../GOOGLE_OAUTH.md). Never commit account tokens or map credential values.
 

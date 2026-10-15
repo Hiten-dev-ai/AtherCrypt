@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, powerMonitor, session } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, powerMonitor, session, shell } = require("electron");
 const path = require("node:path");
 const os = require("node:os");
 const fs = require("node:fs");
@@ -230,14 +230,6 @@ function appIcon() {
 
 function rendererIndexPath() {
   return path.join(isDev ? appRoot() : app.getAppPath(), "dist", "renderer", "index.html");
-}
-
-function bundledWinFspInstallerPath() {
-  const candidates = [
-    path.join(appRoot(), "resources", "installers", "winfsp.msi"),
-    path.join(process.resourcesPath ?? appRoot(), "installers", "winfsp.msi"),
-  ];
-  return candidates.find((candidate) => fs.existsSync(candidate)) || "";
 }
 
 function runRclone(args, options = {}) {
@@ -2606,7 +2598,7 @@ async function completeFirstRunSetup() {
     return { ok: false, message: "Connect Google Drive first." };
   }
   if (!(await isWinFspInstalled())) {
-    return { ok: false, message: "Install WinFsp before continuing." };
+    return { ok: false, message: "WinFsp is required. Install it from the official download page, then refresh setup." };
   }
   if (!hasEncryptedStorage(config)) {
     return { ok: false, message: "Encrypt storage before continuing. Existing Drive data will be copied, not changed." };
@@ -2736,17 +2728,13 @@ async function setStartupEnabled(enabled) {
   return enabled ? installStartupShortcut() : removeStartupShortcut();
 }
 
-async function installWinFsp() {
+async function openWinFspDownload() {
   if (await isWinFspInstalled()) return { ok: true, message: "WinFsp is already installed." };
-  const installer = bundledWinFspInstallerPath();
-  if (!fs.existsSync(installer)) {
-    return { ok: false, message: "Bundled WinFsp installer not found. Place winfsp.msi in resources/installers." };
-  }
   try {
-    childProcess.spawn("msiexec.exe", ["/i", installer], { detached: true, stdio: "ignore", windowsHide: false }).unref();
-    return { ok: true, message: "WinFsp installer launched." };
+    await shell.openExternal("https://github.com/winfsp/winfsp/releases/latest");
+    return { ok: true, message: "WinFsp download page opened. Install it, then click this button again to check setup." };
   } catch (error) {
-    return { ok: false, message: error.message || "Could not launch WinFsp installer." };
+    return { ok: false, message: error.message || "Could not open the WinFsp download page." };
   }
 }
 
@@ -3410,7 +3398,7 @@ async function mountGoogleDrive(config) {
     }
 
     if (!(await isWinFspInstalled())) {
-      throw new Error("WinFsp is required for VFS drive mode. Install WinFsp from setup, then unlock again.");
+      throw new Error("WinFsp is required for VFS drive mode. Install it from the official download page, then unlock again.");
     }
 
     const drive = config.mount.windowsDrive || "R:";
@@ -3761,7 +3749,7 @@ app.whenReady().then(() => {
   registerTrustedHandler("setup:install-startup-shortcut", () => installStartupShortcut());
   registerTrustedHandler("setup:set-startup-enabled", (_event, enabled) => runProfileAction(() => setStartupEnabled(Boolean(enabled))));
   registerTrustedHandler("setup:complete", () => runProfileAction(() => completeFirstRunSetup()));
-  registerTrustedHandler("setup:install-winfsp", () => installWinFsp());
+  registerTrustedHandler("setup:open-winfsp-download", () => openWinFspDownload());
   registerTrustedHandler("setup:reset-account", () => runProfileAction(async () => {
     try {
       await resetAccountForReconnect();

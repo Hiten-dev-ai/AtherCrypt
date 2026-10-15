@@ -8,8 +8,9 @@ Paths are repository-relative. Reviewed 2026-10-03 against Git tracked/non-ignor
 
 | Path | Classification | Role | Owning area | Identifier / consumer |
 | --- | --- | --- | --- | --- |
-| `.gitignore` | First-party configuration | Dependency/output, legacy runtime, vendor-temp and OAuth exclusions | [tooling](areas/tooling.md) | Ignored families below |
+| `.gitignore` | First-party configuration | Dependency/output, legacy runtime, vendor-temp, downloaded rclone and OAuth exclusions | [tooling](areas/tooling.md) | Ignored families below |
 | `AGENTS.md` | First-party instructions | Map-first routing and documentation maintenance | [tooling](areas/tooling.md#documentation-ownership) | Contributors and agents |
+| `LICENSE` | First-party license | Proprietary license for original material owned by Hiten-dev-ai; third-party terms excluded | [tooling](areas/tooling.md#documentation-ownership) | Copyright and permission boundary |
 | `README.md` | First-party documentation | Product workflows, storage/security limits and development entry | [tooling](areas/tooling.md#documentation-ownership) | Focused guides and project map |
 | `package.json` | First-party configuration | Electron entry, npm scripts, NSIS/resource packaging and versions | [tooling](areas/tooling.md#build-and-ci) | main; scripts; build |
 | `package-lock.json` | First-party generated configuration | Lockfile v3; exact dependency graph and root version | [tooling](areas/tooling.md#build-and-ci) | npm ci; check-project.cjs |
@@ -41,7 +42,7 @@ Paths are repository-relative. Reviewed 2026-10-03 against Git tracked/non-ignor
 | Path | Classification | Role | Owning area | Identifier / consumer |
 | --- | --- | --- | --- | --- |
 | `scripts/check-project.cjs` | First-party tooling | Entry/version/resource/security/mount invariants and release OAuth gate | [tooling](areas/tooling.md#build-and-ci) | --release; --existing-accounts |
-| `scripts/vendor-deps.cjs` | First-party tooling | Downloads missing rclone/WinFsp while retaining usable binaries | [tooling](areas/tooling.md#assets-and-vendored-resources) | downloadRcloneBuild; downloadWinFsp |
+| `scripts/vendor-deps.cjs` | First-party tooling | Downloads missing rclone binaries while retaining usable binaries | [tooling](areas/tooling.md#assets-and-vendored-resources) | downloadRcloneBuild |
 | `scripts/make-icons.cjs` | First-party tooling | Converts supplied PNG to generated Windows ICO | [tooling](areas/tooling.md#assets-and-vendored-resources) | pngToIco; build:icons |
 | `scripts/electron-builder-existing.cjs` | First-party configuration | Existing-account package metadata and installer-name override | [tooling](areas/tooling.md#build-and-ci) | athercryptBuild; artifactName |
 | `scripts/installer.nsh` | First-party installer input | Removes current/legacy startup shortcuts on uninstall | [tooling](areas/tooling.md#operations-and-launchers) | customInstall; customUnInstall |
@@ -50,10 +51,6 @@ Paths are repository-relative. Reviewed 2026-10-03 against Git tracked/non-ignor
 | `scripts/remove-installed.cjs` | First-party operation | Bounded install/path/registry/shortcut removal and optional data purge | [tooling](areas/tooling.md#operations-and-launchers) | removePath; removeRegistryEntries; --purge-data |
 | `scripts/benchmark-drive.cjs` | First-party tooling | Read-only plain/crypt root timings and optional transport probes | [tooling](areas/tooling.md#operations-and-launchers) | probe; --transport |
 | `resources/icons/rapsheet-icon.png` | First-party source asset | One supplied PNG for app/tray/installer; path/file metadata inspected | [tooling](areas/tooling.md#assets-and-vendored-resources) | appIconPath; make-icons.cjs; package resources |
-| `resources/installers/README.txt` | First-party documentation | Explains offline WinFsp resource and installed detection | [tooling](areas/tooling.md#assets-and-vendored-resources) | bundledWinFspInstallerPath; isWinFspInstalled |
-| `resources/bin/win-arm64/rclone.exe` | Vendored binary | Upstream ARM64 rclone, architecture-specific runtime input | [tooling](areas/tooling.md#assets-and-vendored-resources) | vendor-deps.cjs; bundledRclonePath |
-| `resources/bin/win-x64/rclone.exe` | Vendored binary | Upstream x64 rclone, architecture-specific runtime input | [tooling](areas/tooling.md#assets-and-vendored-resources) | vendor-deps.cjs; bundledRclonePath |
-| `resources/installers/winfsp.msi` | Vendored binary | Upstream WinFsp for offline setup | [tooling](areas/tooling.md#assets-and-vendored-resources) | downloadWinFsp; installWinFsp |
 
 ## Tests
 
@@ -109,6 +106,8 @@ These bounded families are not substitutes for first-party file entries. New sou
 | `release/qa-*.png` | Generated local UI verification images | [Verification](areas/verification.md); renderer fixture screenshots | 0.1.4 Use my key layout visually inspected; not source/publication input |
 | `.electron-dist/` | Historical alternate generated Electron output | [Tooling](areas/tooling.md); `clean.cjs` retains boundary | Absent at baseline |
 | `resources/.vendor-tmp/` | Temporary upstream download/extraction | [Tooling](areas/tooling.md); `vendor-deps.cjs` | Absent at baseline |
+| `resources/bin/` | Ignored build-downloaded third-party binaries/notices | [Tooling](areas/tooling.md); `vendor-deps.cjs` / `bundledRclonePath` | rclone ARM64/x64 and COPYING notices fetched during packaging; Git checkout contains no binaries |
+| WinFsp installation | External runtime prerequisite | [Tooling](areas/tooling.md); setup opens official release page | User installs separately; installer is not downloaded or bundled |
 | `resources/oauth/google-client.json` | Ignored publisher native-client configuration | [Vault](areas/vault.md#google-authorization), [tooling](areas/tooling.md); publisher/CI input | Resource/directory absent at baseline; record role/keys only |
 | `.rapsheet/` | Ignored legacy local runtime state | [Vault](areas/vault.md#profiles-and-persistence); `legacyDeviceConfigPath` | Present; contents/count not inspected; not disposable output |
 | `.venv/`, `__pycache__/`, `*.py[cod]`, `*.egg-info/` | Historical Python dependency/bytecode ignore families | [Tooling](areas/tooling.md); `.gitignore` | No corresponding first-party Python source or these root directories found |
@@ -127,3 +126,5 @@ Root dotfiles, source, tests, scripts, docs, automation and resource paths were 
 0.1.5 adds the Electron startup fixture and upgrade record: **64 tracked/non-ignored files**, **61 first-party files** and **3 vendor binaries**; **65 inventory entries** including the optional publication document. Review scope is display/readiness, immediate tests/build and related guides; source ownership did not move.
 
 0.1.6 adds the follow-up upgrade record: **65 tracked/non-ignored files**, **62 first-party files** and **3 vendor binaries**; **66 inventory entries** including the optional publication document. Scope is Windows software rendering, startup tests and affected build/guides; no source ownership moved or full baseline was refreshed.
+
+2026-10-15 dependency/license update removes four tracked paths: three upstream binaries and the obsolete installer note, and adds a proprietary LICENSE file. Current checkout has **62 tracked paths**, **62 first-party files**, and no tracked vendor binaries. rclone binaries/notices may exist under ignored `resources/bin/` after packaging; WinFsp is installed separately. Reviewed dependency acquisition, setup IPC/UI, packaging resource lists, license metadata and affected docs; no tests/build were run.

@@ -8,7 +8,7 @@ const CODES = new Set(["none", "timeout", "rate-limit", "authorization", "networ
 const OPERATIONS = new Set([
   "google-oauth:get-status", "google-oauth:reconnect", "google-oauth:use-publisher", "google-oauth:use-custom",
   "profiles:list", "profiles:create", "profiles:select", "profiles:rename", "profiles:disconnect", "profiles:finish-onboarding",
-  "setup:get-status", "setup:set-rapsheet-key", "setup:encrypt-storage", "setup:connect-google-drive", "setup:cancel-connect", "setup:prepare-google-drive", "setup:ensure-drive-folder", "setup:test-mount", "setup:install-usb-key", "setup:install-startup-shortcut", "setup:set-startup-enabled", "setup:complete", "setup:install-winfsp", "setup:reset-account",
+  "setup:get-status", "setup:set-rapsheet-key", "setup:encrypt-storage", "setup:connect-google-drive", "setup:cancel-connect", "setup:prepare-google-drive", "setup:ensure-drive-folder", "setup:test-mount", "setup:install-usb-key", "setup:install-startup-shortcut", "setup:set-startup-enabled", "setup:complete", "setup:open-winfsp-download", "setup:reset-account",
   "rapsheet:unlock", "rapsheet:lock-session", "rapsheet:open-mounted-drive", "rapsheet:remove-usb-key", "rapsheet:set-session-duration", "rapsheet:set-storage-mode",
   ...["cat", "lsf", "lsjson", "mkdir", "copy", "copyto", "sync", "moveto", "backend", "listremotes", "obscure", "config", "version"].map((verb) => `rclone:${verb}`),
   ...["powershell.exe", "reg.exe", "taskkill.exe", "explorer.exe", "msiexec.exe"].map((command) => `system:${command}`),

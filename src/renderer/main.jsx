@@ -129,7 +129,7 @@ const rapsheetApi =
       setStartupEnabled: async (enabled) => ({ ok: true, message: enabled ? "Startup enabled." : "Startup disabled." }),
       complete: async () => ({ ok: true, message: "Setup complete." }),
       cancelConnect: async () => ({ ok: true }),
-      installWinFsp: async () => ({ ok: true, message: "WinFsp ready." }),
+      openWinFspDownload: async () => ({ ok: true, message: "WinFsp download page opened." }),
     },
     minimizeWindow: async () => undefined,
     closeWindow: async () => undefined,
@@ -813,7 +813,7 @@ function App() {
       setSetupKeyConfirm("");
       const status = await refreshSetupStatus(true);
       if (!status?.winFspInstalled) {
-        setSetupMessage("Install WinFsp to finish setup.");
+        setSetupMessage("Install WinFsp from its official download page, then click GET / CHECK WINFSP again.");
         return;
       }
       setSetupMessage("Encrypted storage is ready. Finish setup to continue.");
@@ -1567,9 +1567,9 @@ function App() {
                   <button
                     type="button"
                     disabled={setupBusy}
-                    onClick={() => runSetupStep("Launching WinFsp installer...", rapsheetApi.setup.installWinFsp)}
+                    onClick={() => runSetupStep("Opening WinFsp download page...", rapsheetApi.setup.openWinFspDownload)}
                   >
-                    INSTALL WINFSP
+                    GET / CHECK WINFSP
                   </button>
                 ) : null}
 

@@ -5,7 +5,6 @@ const childProcess = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
 const binDir = path.join(root, "resources", "bin");
-const installerDir = path.join(root, "resources", "installers");
 const tempDir = path.join(root, "resources", ".vendor-tmp");
 const DOWNLOAD_TIMEOUT_MS = 45000;
 
@@ -22,7 +21,6 @@ const rcloneDownloads = [
 
 function ensureDirs() {
   fs.mkdirSync(binDir, { recursive: true });
-  fs.mkdirSync(installerDir, { recursive: true });
   fs.mkdirSync(tempDir, { recursive: true });
 }
 
@@ -33,33 +31,6 @@ function hasUsableFile(filePath, minimumBytes) {
   } catch {
     return false;
   }
-}
-
-function fetchJson(url) {
-  return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers: { "User-Agent": "Rapsheet vendor script" } }, (response) => {
-        if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          fetchJson(response.headers.location).then(resolve, reject);
-          return;
-        }
-
-        let body = "";
-        response.on("data", (chunk) => {
-          body += chunk;
-        });
-        response.on("end", () => {
-          try {
-            resolve(JSON.parse(body));
-          } catch (error) {
-            reject(error);
-          }
-        });
-      })
-      .on("error", reject);
-    request.setTimeout(DOWNLOAD_TIMEOUT_MS, () => {
-      request.destroy(new Error(`Download timed out: ${url}`));
-    });
-  });
 }
 
 function download(url, target) {
@@ -125,8 +96,9 @@ async function downloadRcloneBuild({ name, url }) {
   const extractDir = path.join(tempDir, name);
   const archBinDir = path.join(binDir, name);
   const target = path.join(archBinDir, "rclone.exe");
+  const licenseTarget = path.join(archBinDir, "COPYING");
 
-  if (hasUsableFile(target, 10 * 1024 * 1024)) {
+  if (hasUsableFile(target, 10 * 1024 * 1024) && hasUsableFile(licenseTarget, 100)) {
     console.log(`Using existing ${name} rclone -> ${target}`);
     return;
   }
@@ -136,25 +108,13 @@ async function downloadRcloneBuild({ name, url }) {
 
   const source = findFile(extractDir, "rclone.exe");
   if (!source) throw new Error(`Downloaded ${name} rclone archive did not contain rclone.exe.`);
+  const licenseSource = findFile(extractDir, "COPYING");
+  if (!licenseSource) throw new Error(`Downloaded ${name} rclone archive did not contain COPYING.`);
 
   fs.mkdirSync(archBinDir, { recursive: true });
   fs.copyFileSync(source, target);
+  fs.copyFileSync(licenseSource, licenseTarget);
   console.log(`Downloaded ${name} rclone -> ${target}`);
-}
-
-async function downloadWinFsp() {
-  const target = path.join(installerDir, "winfsp.msi");
-  if (hasUsableFile(target, 1024 * 1024)) {
-    console.log(`Using existing WinFsp installer -> ${target}`);
-    return;
-  }
-
-  const release = await fetchJson("https://api.github.com/repos/winfsp/winfsp/releases/latest");
-  const asset = release.assets.find((item) => /\.msi$/i.test(item.name));
-  if (!asset) throw new Error("No WinFsp MSI asset found in the latest GitHub release.");
-
-  await download(asset.browser_download_url, target);
-  console.log(`Downloaded ${asset.name} -> ${target}`);
 }
 
 async function main() {
@@ -163,7 +123,6 @@ async function main() {
     for (const rcloneDownload of rcloneDownloads) {
       await downloadRcloneBuild(rcloneDownload);
     }
-    await downloadWinFsp();
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

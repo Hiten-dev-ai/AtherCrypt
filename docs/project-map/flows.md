@@ -57,7 +57,7 @@ Owners: [profiles](areas/vault.md#profiles-and-persistence). Checks: profile/wor
 ## Unlock, mount, lock, and recovery
 
 1. Renderer `unlock` advances its mount epoch and invokes `rapsheet:unlock`. Main rejects conflicting operations, optionally selects a USB-matching profile, verifies password or portable USB and configures crypt.
-2. `mountGoogleDrive` verifies encryption/WinFsp, releases previous mount, calls `recoverPendingLocalSession`, then canonical layout. Local-copy pulls ciphertext; cloud skips full pull.
+2. `mountGoogleDrive` verifies encryption and user-installed WinFsp, releases previous mount, calls `recoverPendingLocalSession`, then canonical layout. Local-copy pulls ciphertext; cloud skips full pull.
 3. Main writes `local-session.json`, sets crypt target and calls `startFixedDriveMount` with shared `vfsMountArgs` / separate mode cache. Authenticated loopback RC and drive readiness precede success.
 4. Main starts backend password timer/background local-copy sync and schedules Explorer. Renderer installs mounted state/deadline before ending transition; stale status replies are rejected.
 5. IPC Lock, timer, USB removal, Windows screen lock or tray Quit enters `lockAndSyncSession`. `unmountGoogleDrive` drains RC writes and clean-cache metadata, releases drive, then lock checks cache again and records flush.

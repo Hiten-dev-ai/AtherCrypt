@@ -60,7 +60,7 @@ All methods are under `window.rapsheet`. Every invoke below is registered in mai
 | `setup.installStartupShortcut` | `setup:install-startup-shortcut` | installStartupShortcut |
 | `setup.setStartupEnabled` | `setup:set-startup-enabled` | setStartupEnabled |
 | `setup.complete` | `setup:complete` | completeFirstRunSetup |
-| `setup.installWinFsp` | `setup:install-winfsp` | installWinFsp; msiexec |
+| `setup.openWinFspDownload` | `setup:open-winfsp-download` | openWinFspDownload; opens official releases page |
 | `setup.resetAccount` | `setup:reset-account` | resetAccountForReconnect; different from catalog disconnect |
 | `getSessionDuration` | `rapsheet:get-session-duration` | loadDeviceConfig; default 60 |
 | `setSessionDuration` | `rapsheet:set-session-duration` | saveDeviceConfig; clamps 5-180 minutes |

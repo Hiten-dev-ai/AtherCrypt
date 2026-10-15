@@ -99,7 +99,7 @@ function fixture({ stage = "complete", driveCount = 2, activeSecond = false, pub
       prepareGoogleDrive: async () => { status.folderReady = true; return { ok: true }; },
       setRapsheetKey: async () => { status.rapsheetKeyConfigured = true; return { ok: true }; },
       encryptStorage: async () => { status.encryptedStorageReady = true; return { ok: true }; },
-      installUsbKey: async () => ({ ok: true }), installWinFsp: async () => ({ ok: true }),
+      installUsbKey: async () => ({ ok: true }), openWinFspDownload: async () => ({ ok: true }),
       cancelConnect: async () => { calls.push("oauth-cancel"); window.__fixture.finishOAuth?.({ ok: false, cancelled: true, message: "Sign-in cancelled. Existing connection was kept." }); return { ok: true }; },
       complete: async () => { status.setupComplete = true; return { ok: true }; },
     },

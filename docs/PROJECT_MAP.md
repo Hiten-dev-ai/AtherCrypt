@@ -1,6 +1,6 @@
 # AtherCrypt Project Map
 
-AtherCrypt is one Windows desktop app: Electron main process, sandboxed React/Vite renderer, bundled rclone, and WinFsp. It mounts an encrypted Google Drive vault at fixed `R:`. Each Drive profile owns credentials, metadata, caches, and recovery state; one profile mounts at a time. There is no separate server, database, workspace package, or nested first-party project.
+AtherCrypt is one Windows desktop app: Electron main process, sandboxed React/Vite renderer, rclone downloaded during packaging, and user-installed WinFsp. It mounts an encrypted Google Drive vault at fixed `R:`. Each Drive profile owns credentials, metadata, caches, and recovery state; one profile mounts at a time. There is no separate server, database, workspace package, or nested first-party project.
 
 Read [AGENTS.md](../AGENTS.md), use the routing table, then read the named implementation and immediate callers. Paths below are repository-relative; the root is the directory containing `package.json`. Read the applicable [data boundaries](DATA_SAFETY.md), [diagnostics](DIAGNOSTICS.md), and [publisher OAuth guide](GOOGLE_OAUTH.md) before edits.
 
@@ -24,7 +24,7 @@ Read [AGENTS.md](../AGENTS.md), use the routing table, then read the named imple
 | Build, assets, installers, CI, existing-account update | `package.json`; `scripts/check-project.cjs`, `vendor-deps.cjs`, `make-icons.cjs`, `electron-builder-existing.cjs`, `installer.nsh`; `.github/workflows/ci.yml` | npm scripts; electron-builder; CI `validate` / `package` | [Build flow](project-map/flows.md#build-and-release); verify; packaging only when requested |
 | Reset, uninstall, purge, clean, legacy launchers | `scripts/reset-state.cjs`, `remove-installed.cjs`, `clean.cjs`; root batch/VBScript launchers | npm operations and Windows shortcuts | [Operations](project-map/areas/tooling.md#operations-and-launchers); pending-session/path guards; no Drive deletion |
 | Test selection and fixture prerequisites | `tests/` | `package.json.scripts`; CI validation | [Verification](project-map/areas/verification.md); distinguish unit/mock/local/live scope |
-| Navigation, guides, release evidence | `AGENTS.md`, `README.md`, `docs/`, `resources/installers/README.txt` | Contributors and agents | [Inventory](project-map/inventory.md); maintain routes, ownership, links, constraints, and checks |
+| Navigation, guides, release evidence, project license | `AGENTS.md`, `README.md`, `LICENSE`, `docs/` | Contributors and agents | [Inventory](project-map/inventory.md); maintain routes, ownership, links, constraints, and checks |
 
 ## Architecture and area index
 
@@ -36,7 +36,7 @@ Read [AGENTS.md](../AGENTS.md), use the routing table, then read the named imple
   electron/                main entry, preload, backend helpers
   src/renderer/            React interface and stylesheet
   scripts/                 build/resource tools and explicit Windows operations
-  resources/               icon source, ARM64/x64 rclone, offline WinFsp
+  resources/               icon source, ignored build-downloaded ARM64/x64 rclone, OAuth input
   tests/                   helper/workflow tests and separate integration fixtures
   docs/                    authoritative workflow, security and debugging guides
     PROJECT_MAP.md         stable routing entry
@@ -82,3 +82,5 @@ Incremental scope on **2026-10-05**: hidden startup/second-instance handling, st
 0.1.5 incremental scope on the same date: first-paint/React-ready display gate, queued manual opening, repaint on reopen, real Electron startup fixture and immediate callers/build/docs. See [0.1.5 evidence](releases/v0.1.5.md). Existing state and pending recovery remain intact; no full rescan.
 
 0.1.6 follow-up: user clarified a persistent post-reboot black window requiring full quit/relaunch. The delayed-load reproduction does not establish its cause. Windows now selects software rendering before Electron readiness; tests check the actual backend. See [0.1.6 evidence and reboot limitation](releases/v0.1.6.md). Review covers graphics startup policy and immediate tests/build/docs.
+
+Incremental scope on **2026-10-15**: dependency cleanup, rclone build-time downloads, external WinFsp setup, proprietary license metadata, packaging checks and affected maps/guides. Tracked rclone/WinFsp binaries and obsolete installer instructions are removed. No runtime tests were run.

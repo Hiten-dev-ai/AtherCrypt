@@ -53,10 +53,6 @@
         "to": "bin"
       },
       {
-        "from": "resources/installers",
-        "to": "installers"
-      },
-      {
         "from": "resources/icons",
         "to": "icons"
       }
@@ -82,7 +78,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "UNLICENSED",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "devDependencies": {

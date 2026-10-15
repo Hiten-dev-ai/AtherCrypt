@@ -75,4 +75,8 @@ release\AtherCrypt-Setup-0.1.6-x64.exe
 
 Until publisher OAuth is configured, an explicitly limited ARM64 update is available via `npm run dist:win:arm64:existing`. It produces `release\AtherCrypt-Setup-0.1.6-arm64-existing-accounts.exe`. This update preserves existing connections. New accounts can use **Use my key** with their own Desktop OAuth client; default sign-in requires publisher configuration. Standard installers remain blocked without a valid publisher client. See the [0.1.6 upgrade record](docs/releases/v0.1.6.md).
 
-The installers bundle matching ARM64/x64 rclone binaries and WinFsp. `npm run verify` runs syntax checks, unit tests, project invariants, and the renderer build. See [the project map](docs/PROJECT_MAP.md) for change routing and data boundaries.
+Packaging downloads matching ARM64/x64 rclone binaries and their `COPYING` notice from the official rclone site when they are missing; these files stay out of Git. WinFsp is a separate user-installed prerequisite, not bundled with AtherCrypt. The setup button opens the [official WinFsp releases](https://github.com/winfsp/winfsp/releases/latest); install it, then click **GET / CHECK WINFSP** again. `npm run verify` runs syntax checks, unit tests, project invariants, and the renderer build. See [the project map](docs/PROJECT_MAP.md) for change routing and data boundaries.
+
+## License
+
+AtherCrypt's original material is proprietary and all rights are reserved; see [LICENSE](LICENSE). Third-party components keep their own licenses and notices.
